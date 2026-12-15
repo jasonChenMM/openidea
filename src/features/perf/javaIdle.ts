@@ -1,13 +1,13 @@
 import { create } from "zustand";
 import type { ServerInfo } from "@/bindings";
-import { onEditorEvent } from "@/editor/api";
+import { onEditorEvent, openEditorPaths } from "@/editor/api";
 import { call, commands, isTauri, onIdeEvent } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import { isRemoteWindow } from "@/platform/remote";
 import { tx } from "@/platform/i18n";
 import { refreshMetrics } from "./store";
 
-type Delay = "0" | "5" | "15" | "30";
+type Delay = "0" | "5" | "15" | "30" | "noJava";
 interface IdleState {
   delay: Delay;
   sleeping: boolean;
@@ -36,10 +36,17 @@ export function candidates(list: ServerInfo[], running: boolean, debugging: bool
   return java.filter((s) => s.status === "ready" && s.pid != null);
 }
 
+function eligible(delay: Delay) {
+  return delay === "noJava"
+    ? !openEditorPaths().some((path) => path.toLowerCase().endsWith(".java"))
+    : delay !== "0" && background();
+}
+
 function schedule() {
   clearTimeout(timer);
-  if (!root() || !background() || !isTauri() || isRemoteWindow() || state().delay === "0" || state().sleeping) return;
-  timer = setTimeout(() => void sleepJava(true), Number(state().delay) * 60000);
+  const { delay, sleeping } = state();
+  if (!root() || !isTauri() || isRemoteWindow() || sleeping || !eligible(delay)) return;
+  timer = setTimeout(() => void sleepJava(true), (delay === "noJava" ? 5 : Number(delay)) * 60000);
 }
 
 export function setDelay(delay: Delay) {
@@ -61,7 +68,8 @@ export async function sleepJava(auto = false) {
   if (!root() || state().pending || state().sleeping || isRemoteWindow()) return;
   const epoch = generation;
   const delay = state().delay;
-  const cancelled = () => epoch !== generation || wakeRequested || (auto && (!background() || state().delay !== delay));
+  const cancelled = () =>
+    epoch !== generation || wakeRequested || (auto && (!eligible(delay) || state().delay !== delay));
   wakeRequested = false;
   update({ pending: true, message: null });
   try {
@@ -86,7 +94,7 @@ export async function sleepJava(auto = false) {
     if (epoch === generation) {
       update({ pending: false });
       changed();
-      if (wakeRequested || (auto && !background())) void wakeJava();
+      if (wakeRequested || (auto && cancelled())) void wakeJava();
       else schedule();
     }
   }
@@ -127,7 +135,7 @@ export function activateJavaIdle() {
     let delay: Delay = "0";
     try {
       const stored = localStorage.getItem(key());
-      if (stored === "0" || stored === "5" || stored === "15" || stored === "30") delay = stored;
+      if (stored === "0" || stored === "5" || stored === "15" || stored === "30" || stored === "noJava") delay = stored;
     } catch {
       /* Default delay. */
     }
@@ -142,18 +150,30 @@ export function activateJavaIdle() {
     }
   });
   function visibility() {
+    if (state().delay === "noJava") return;
     schedule();
     if (!background() && state().pending) void wakeJava();
   }
   // Window blur may fire before hasFocus() changes.
-  const blur = () => queueMicrotask(schedule);
+  const blur = () => queueMicrotask(visibility);
   window.addEventListener("focus", visibility);
   window.addEventListener("blur", blur);
   document.addEventListener("visibilitychange", visibility);
   const editor = onEditorEvent((e) => {
     if (
+      state().delay === "noJava" &&
+      (e.type === "docOpened" || e.type === "docClosed") &&
+      e.path.toLowerCase().endsWith(".java")
+    ) {
+      // The tabs store can be updated after the document event.
+      const epoch = generation;
+      queueMicrotask(() => {
+        if (epoch === generation) schedule();
+      });
+    }
+    if (
       (state().sleeping || state().pending) &&
-      !background() &&
+      (!background() || (state().delay === "noJava" && e.type === "docOpened")) &&
       (e.type === "activeEditorChanged" ||
         e.type === "docChanged" ||
         e.type === "caretMoved" ||

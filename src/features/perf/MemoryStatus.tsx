@@ -165,16 +165,17 @@ export function MemoryDetails({ metrics: m }: { metrics: AppMetrics }) {
             </Button>
           </div>
           <div className={styles.row}>
-            <span className={styles.label}>{tx("Pause in background after")}</span>
+            <span className={styles.label}>{tx("Auto-pause Java")}</span>
             <Select
               value={idle.delay}
-              aria-label={tx("Pause in background after")}
+              aria-label={tx("Auto-pause Java")}
               onChange={setDelay}
               options={[
                 { value: "0", label: tx("Never") },
-                { value: "5", label: tx("5 min") },
-                { value: "15", label: tx("15 min") },
-                { value: "30", label: tx("30 min") },
+                { value: "noJava", label: tx("No Java tabs for 5 min") },
+                { value: "5", label: tx("Background for 5 min") },
+                { value: "15", label: tx("Background for 15 min") },
+                { value: "30", label: tx("Background for 30 min") },
               ]}
             />
           </div>

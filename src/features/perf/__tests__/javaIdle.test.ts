@@ -10,6 +10,7 @@ const calls = vi.hoisted(() => ({
   runList: vi.fn(),
   debugSessions: vi.fn(),
   editor: vi.fn(),
+  paths: vi.fn(),
 }));
 vi.mock("@/platform/ipc", async (orig) => ({
   ...(await orig<typeof import("@/platform/ipc")>()),
@@ -21,6 +22,7 @@ vi.mock("@/platform/ipc", async (orig) => ({
 vi.mock("../store", () => ({ refreshMetrics: vi.fn() }));
 vi.mock("@/platform/remote", () => ({ isRemoteWindow: () => false }));
 vi.mock("@/editor/api", () => ({
+  openEditorPaths: calls.paths,
   onEditorEvent: (listener: unknown) => {
     calls.editor(listener);
     return () => {};
@@ -43,6 +45,7 @@ beforeEach(() => {
   calls.lspServers.mockResolvedValue([java]);
   calls.debugSessions.mockResolvedValue([]);
   calls.runList.mockResolvedValue([]);
+  calls.paths.mockReturnValue([]);
   dispose = activateJavaIdle();
 });
 afterEach(() => {
@@ -99,6 +102,36 @@ describe("Java resource policy", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(calls.lspRestart).toHaveBeenCalledExactlyOnceWith(2);
     expect(useJavaIdle.getState().sleeping).toBe(false);
+  });
+  it("pauses in the foreground only after the last Java tab closes and wakes on reopen", async () => {
+    const handle = calls.editor.mock.calls[0]![0];
+    calls.paths.mockReturnValue(["/a/A.JAVA", "/a/readme.md"]);
+    setDelay("noJava");
+    await vi.advanceTimersByTimeAsync(360000);
+    expect(calls.lspStop).not.toHaveBeenCalled();
+    handle({ type: "docClosed", path: "/a/A.JAVA" });
+    calls.paths.mockReturnValue(["/a/readme.md"]);
+    await vi.advanceTimersByTimeAsync(240000);
+    focus(false);
+    focus(true);
+    await vi.advanceTimersByTimeAsync(59999);
+    expect(calls.lspStop).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls.lspStop).toHaveBeenCalledExactlyOnceWith(2);
+    calls.lspServers.mockResolvedValue([stopped]);
+    calls.paths.mockReturnValue(["/a/A.java"]);
+    handle({ type: "docOpened", path: "/a/A.java" });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls.lspRestart).toHaveBeenCalledExactlyOnceWith(2);
+  });
+  it("rechecks Java tabs when the server query finishes", async () => {
+    setDelay("noJava");
+    calls.lspServers.mockImplementationOnce(async () => {
+      calls.paths.mockReturnValue(["/a/A.java"]);
+      return [java];
+    });
+    await vi.advanceTimersByTimeAsync(300000);
+    expect(calls.lspStop).not.toHaveBeenCalled();
   });
   it("keeps Java warm by default", async () => {
     focus(false);

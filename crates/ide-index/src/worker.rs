@@ -760,7 +760,10 @@ impl Shared {
             // a follow-up reconcile scan can have scheduled=0 and still need to write it.
             // Respect the refresh backoff for both full and subtree scans so rapid
             // rescans don't rewrite a multi-second snapshot back-to-back.
-            if index_changed || !store.snapshot_exists() {
+            // Only startup supplies a prewalked full tree, after fast-start validation
+            // failed. Repair the rejected manifest even when all file records matched.
+            let repair_manifest = dirs.is_none() && was_prewalked;
+            if index_changed || repair_manifest || !store.snapshot_exists() {
                 if self.snapshot_may_refresh() {
                     self.write_snapshot(store, &filter, guard);
                 } else {
@@ -1828,6 +1831,38 @@ mod metric_tests {
         assert_eq!((counts.discovered, counts.metadata_reused, counts.scheduled), (1, 1, 0));
         assert_eq!(counts.outcomes, ExtractionCounts::default());
         assert_eq!(index.data.read().symbol_count, 1);
+    }
+
+    #[test]
+    fn startup_repairs_rejected_ignore_manifest_without_reparsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+        let cache = dir.path().join("cache");
+        let open = || {
+            let mut index = shared(&root);
+            index.store = Some(Store::open(&cache, &root, "metrics-test").unwrap());
+            index
+        };
+        let guard = || SystemTime::now() + Duration::from_secs(2);
+        {
+            let index = open();
+            index.scan(None, &[], None, guard()).unwrap();
+        }
+        // An external ignore file changes without touching the project tree.
+        std::fs::write(dir.path().join(".ignore"), "unused.txt\n").unwrap();
+        {
+            let index = open();
+            assert_eq!(index.try_fast_start(), Err("ignore files changed"));
+            let found = index.walk_roots(None);
+            index.load_persisted(&found);
+            let counts = index.scan(None, &[], Some(found), guard()).unwrap();
+            assert_eq!(counts.metadata_reused, 1);
+            assert_eq!(counts.outcomes.symbol_extractions, 0);
+        }
+        assert_eq!(open().try_fast_start(), Ok(()));
     }
 
     #[test]
