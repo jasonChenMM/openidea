@@ -1949,8 +1949,12 @@ fn processor_workspace(processor_path: bool, processor: &str) -> Option<Fixture>
         standalone_pom("app", "1", &["proc:1"])
     };
     // As processor projects do: their own service file names a class javac hasn't compiled yet.
-    let proc = standalone_pom("proc", "1", &[])
-        .replace("</properties>", "<maven.compiler.proc>none</maven.compiler.proc></properties>");
+    // Older compiler plugins (including 3.11) expose <proc> but ignore maven.compiler.proc.
+    let proc = standalone_pom("proc", "1", &[]).replace(
+        "</project>",
+        "<build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId>\
+         <configuration><proc>none</proc></configuration></plugin></plugins></build></project>",
+    );
     let projects = [("proc", proc), ("app", app)];
     let files = [
         ("proc/src/main/java/proc/P.java", processor),
@@ -1993,10 +1997,7 @@ fn a_processor_change_leaves_a_project_with_processing_off_alone() {
     let Some(f) = processor_workspace(true, &generating_processor("\"first\"")) else { return };
     // `app` keeps the processor path, with processing off.
     let pom = fs::read_to_string(f.root.join("app/pom.xml")).unwrap();
-    f.write(
-        "app/pom.xml",
-        &pom.replace("</properties>", "<maven.compiler.proc>none</maven.compiler.proc></properties>"),
-    );
+    f.write("app/pom.xml", &pom.replace("<configuration>", "<configuration><proc>none</proc>"));
     f.write("app/src/main/java/a/A.java", APP_SRC.replace("c.C.name()", "\"off\"").as_str());
     assert_eq!(launch_output(&f), "off");
     f.write("proc/src/main/java/proc/P.java", &generating_processor("\"second\""));

@@ -217,6 +217,29 @@ fn maven_sync_goals(
     goals
 }
 
+// The optional budget is confined to the short-lived model import JVM.
+// Leave custom JVM settings, build/run commands and persistent daemons alone.
+fn maven_sync_env(
+    env: &BTreeMap<String, String>,
+    enabled: bool,
+    command: &str,
+    inherited: bool,
+    options: &[PathBuf],
+) -> BTreeMap<String, String> {
+    let mut result = env.clone();
+    if enabled
+        && !inherited
+        && !maven::is_mvnd_command(command)
+        && !env.keys().any(|name| SYNC_JVM_SETTINGS.iter().any(|key| key.eq_ignore_ascii_case(name)))
+        && !options.iter().any(|file| file.ends_with("jvm.config"))
+    {
+        result.insert("MAVEN_OPTS".into(), "-Xmx1280m -XX:ActiveProcessorCount=4".into());
+    }
+    result
+}
+
+const SYNC_JVM_SETTINGS: [&str; 4] = ["MAVEN_OPTS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"];
+
 /// The settings' Maven options for the sync runs: the thread count (`-T`, also
 /// `--threads`) is left out, because the sync pins its own `-T1` — its console
 /// output is parsed as one stream, which a parallel build interleaves.
@@ -662,7 +685,14 @@ pub fn sync_maven_skipping(
         }
         args.extend(maven_sync_goals(&effective, options.offline, repo.as_deref(), maven::maven_version(command)));
         progress(SyncProgress { message: format!("Reading {}", top.display_name), fraction: None });
-        let out = run(command, &args, &root.join(&top.dir), &options.env, cancel, |line| {
+        let sync_env = maven_sync_env(
+            &options.env,
+            std::env::var("OPENIDEA_MAVEN_SYNC_BUDGET").as_deref() == Ok("1"),
+            command,
+            SYNC_JVM_SETTINGS.iter().any(|key| std::env::var_os(key).is_some()),
+            &model.option_files,
+        );
+        let out = run(command, &args, &root.join(&top.dir), &sync_env, cancel, |line| {
             if let Some((name, i, total)) = maven_building(line) {
                 let fraction = (i.saturating_sub(1) as f32 / total.max(1) as f32).min(1.0);
                 progress(SyncProgress { message: format!("Building model of {name}"), fraction: Some(fraction) });
@@ -1903,6 +1933,19 @@ printf '@openidea-model\t%s\n' '{app}'
         assert!(json.as_object_mut().unwrap().remove("jdk_activations").is_some());
         write_cache(&project.1, MAVEN_CACHE, &json).unwrap();
         assert!(!loaded_with_jdk(&project, Some(17)).stale);
+    }
+
+    #[test]
+    fn import_budget_respects_existing_jvm_settings() {
+        let env = BTreeMap::new();
+        let budget = maven_sync_env(&env, true, "mvn", false, &[]);
+        assert_eq!(budget["MAVEN_OPTS"], "-Xmx1280m -XX:ActiveProcessorCount=4");
+        assert_eq!(maven_sync_env(&env, false, "mvn", false, &[]), env);
+        assert_eq!(maven_sync_env(&env, true, "mvnd", false, &[]), env);
+        assert_eq!(maven_sync_env(&env, true, "mvn", true, &[]), env);
+        assert_eq!(maven_sync_env(&env, true, "mvn", false, &[".mvn/jvm.config".into()]), env);
+        let custom = BTreeMap::from([("Maven_Opts".into(), "-Xmx3g".into())]);
+        assert_eq!(maven_sync_env(&custom, true, "mvn", false, &[]), custom);
     }
 
     #[cfg(unix)]
