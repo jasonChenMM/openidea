@@ -1,4 +1,9 @@
 {
+  "Resource trends · last 10 minutes": "资源趋势 · 最近 10 分钟",
+  "IDE + servers": "IDE 与语言服务",
+  "Each row scales independently. Gaps indicate missing samples.": "各行独立缩放，空白表示没有采样。",
+  "Recent tasks · 0.5 s or longer": "最近任务 · 耗时至少 0.5 秒",
+  "Syncing Maven projects": "同步 Maven 项目",
   "Backend": "后端进程",
   "Web content": "网页内容",
   "Networking": "网络进程",

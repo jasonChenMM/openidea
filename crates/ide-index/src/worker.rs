@@ -21,12 +21,25 @@ use std::time::{Duration, Instant, SystemTime};
 /// (which may block on channel backpressure while the index thread waits for
 /// `IndexData::write`) must never compete for the same workers.
 static INDEX_POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = index_threads(available, std::env::var("OPENIDEA_INDEX_THREADS").ok().as_deref());
+    tracing::info!(threads, available, "background index pool");
     rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
         .thread_name(|i| format!("openidea-index-{i}"))
         .stack_size(crate::INDEX_STACK)
         .build()
         .expect("cannot build index thread pool")
 });
+
+// Leave capacity for foreground Git, Java and the WebView during a cold scan.
+fn index_threads(available: usize, override_value: Option<&str>) -> usize {
+    let limit = available.max(1);
+    override_value
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .map_or_else(|| limit.saturating_sub(2).clamp(1, 8), |n| n.min(limit))
+}
 
 /// Files larger than this are listed but not parsed for symbols.
 pub const MAX_SYMBOL_FILE: u64 = 2 * 1024 * 1024;
@@ -1067,6 +1080,10 @@ impl Shared {
         // `BINARY_SNIFF` bytes alone, so it is never read whole or hashed.
         let mut bytes = Vec::with_capacity(f.size as usize);
         let read = std::fs::File::open(&f.path).and_then(|mut file| {
+            if f.size <= BINARY_SNIFF as u64 {
+                file.read_to_end(&mut bytes)?;
+                return Ok(bytes.iter().take(BINARY_SNIFF).any(|b| *b == 0));
+            }
             (&mut file).take(BINARY_SNIFF as u64).read_to_end(&mut bytes)?;
             if bytes.contains(&0) {
                 return Ok(true);
@@ -2204,6 +2221,16 @@ mod metric_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn index_budget_leaves_room_for_the_editor() {
+        use super::index_threads;
+        assert_eq!(index_threads(1, None), 1);
+        assert_eq!(index_threads(4, None), 2);
+        assert_eq!(index_threads(32, Some("0")), 8);
+        assert_eq!(index_threads(16, Some("3")), 3);
+        assert_eq!(index_threads(8, Some("99")), 8);
+    }
+
     #[test]
     fn a_costly_snapshot_waits_longer_before_the_next() {
         use super::{SNAPSHOT_EVERY_MAX, gap_after};

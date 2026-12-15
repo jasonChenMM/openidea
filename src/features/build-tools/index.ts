@@ -265,9 +265,12 @@ export function activate(): () => void {
     toolWindowService().show("gradle", true);
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const scheduleLoad = () => {
+  let quietUntil = 0;
+  const scheduleLoad = (delay = 300) => {
     clearTimeout(timer);
-    timer = setTimeout(() => void loadModel(), 300);
+    const now = Date.now();
+    quietUntil = Math.max(quietUntil, now + delay);
+    timer = setTimeout(() => void loadModel(), quietUntil - now);
   };
   const disposers: Array<() => void> = [
     registerOverlay({ id: "spring.editStarters", component: EditStartersHost }),
@@ -331,7 +334,9 @@ export function activate(): () => void {
     }),
     useProject.subscribe((s, prev) => {
       if (s.project?.root === prev.project?.root && s.project?.trusted === prev.project?.trusted) return;
+      clearTimeout(timer);
       syncedGradle.clear();
+      quietUntil = 0;
       syncedMaven.clear();
       resetBuild();
       useSbtTree.setState({ expanded: null });
@@ -345,10 +350,12 @@ export function activate(): () => void {
       if (!changed.length) return;
       // Changes the IDE's own saves didn't make came from outside (a VCS update, another tool),
       // also for a build file open in a tab.
-      if (changedOutsideIde(changed)) noteExternalBuildChange();
-      scheduleLoad();
+      const external = changedOutsideIde(changed);
+      if (external) noteExternalBuildChange();
+      // A checkout often delivers multiple POM batches before the working tree settles.
+      scheduleLoad(external && changed.some((path) => /(^|[\\/])pom\.xml$/i.test(path)) ? 1200 : 300);
     }),
-    onIdeEvent("projectRootsChanged", scheduleLoad),
+    onIdeEvent("projectRootsChanged", () => scheduleLoad()),
     // Launch settings affect the model's commands and file exclusions affect Maven discovery.
     onIdeEvent("settingsChanged", (e) => {
       if (e.key === "languages.java.maven.autoDiscover") {

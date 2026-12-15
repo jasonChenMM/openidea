@@ -7,6 +7,7 @@ import { indicatorTooltip, summarizeMemory } from "../memory";
 import { MemoryDetails } from "../MemoryStatus";
 import { PerfOverlay } from "../PerfOverlay";
 import { usePerf } from "../store";
+import { appendSample, sample } from "../ResourceHistory";
 import { perfActions } from "../actions";
 
 const MB = 1024 * 1024;
@@ -41,6 +42,13 @@ const metrics: AppMetrics = {
 };
 
 describe("perf views", () => {
+  it("limits history to IDE processes and expires old samples", () => {
+    const first = sample(metrics, 0);
+    expect(first).toMatchObject({ cpu: 5.25, bytes: 1260 * MB, java: null });
+    const next = sample(metrics, 600000);
+    expect(appendSample([first], next)).toEqual([next]);
+    expect(appendSample(Array(130).fill(first), first)).toHaveLength(121);
+  });
   it("localizes metrics and keeps executable names intact", async () => {
     await setLocale("zh");
     try {

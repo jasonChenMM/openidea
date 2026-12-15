@@ -290,7 +290,18 @@ pub(crate) fn write_cache<T: Serialize>(dir: &Path, name: &str, value: &T) -> Id
 
 /// FNV-1a over the paths and contents of `files` (missing files count as empty).
 fn hash_files(files: &[PathBuf]) -> String {
-    hash_contents(files, |f| std::fs::read(f).unwrap_or_default())
+    hash_contents(files, |f| {
+        let bytes = std::fs::read(f).unwrap_or_default();
+        // XML normalizes line endings. Git may change them on checkout without
+        // changing the Maven model. Leave non-XML and non-UTF8 inputs untouched.
+        if f.extension().is_some_and(|ext| ext == "xml")
+            && bytes.contains(&b'\r')
+            && let Ok(text) = std::str::from_utf8(&bytes)
+        {
+            return text.replace("\r\n", "\n").replace('\r', "\n").into_bytes();
+        }
+        bytes
+    })
 }
 
 /// Identifies the scripts run with Isolated Projects kept: a build they failed on is tried again with newer ones.
@@ -350,20 +361,70 @@ fn now_ms() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
 }
 
+// A large reactor's dependency tree can be many MiB. Reuse one parsed
+// model briefly across watcher bursts, validating the bytes on every hit.
+fn recent_maven(cache_dir: &Path) -> Option<Arc<MavenCache>> {
+    type Recent = (blake3::Hash, std::time::Instant, Arc<MavenCache>);
+    static LAST: Mutex<Option<Recent>> = Mutex::new(None);
+    let bytes = std::fs::read(cache_dir.join(MAVEN_CACHE)).ok()?;
+    let digest = blake3::hash(&bytes);
+    if let Ok(last) = LAST.lock()
+        && let Some((key, written, cached)) = last.as_ref()
+        && *key == digest
+        && written.elapsed().as_secs() < 60
+    {
+        tracing::debug!("Maven model reused");
+        return Some(Arc::clone(cached));
+    }
+    let parsed = Arc::new(serde_json::from_slice::<MavenCache>(&bytes).ok()?);
+    if bytes.len() <= 12 * 1024 * 1024
+        && let Ok(mut last) = LAST.lock()
+    {
+        // A single sleeper expires the entry even if no further reads arrive.
+        if last.is_none()
+            && std::thread::Builder::new()
+                .name("maven-cache-expiry".into())
+                .spawn(|| {
+                    let ttl = std::time::Duration::from_secs(60);
+                    let mut wait = ttl;
+                    loop {
+                        std::thread::sleep(wait);
+                        let Ok(mut slot) = LAST.lock() else { return };
+                        let Some((_, written, _)) = slot.as_ref() else { return };
+                        wait = ttl.saturating_sub(written.elapsed());
+                        if wait.is_zero() {
+                            *slot = None;
+                            return;
+                        }
+                    }
+                })
+                .is_err()
+        {
+            return Some(parsed);
+        }
+        *last = Some((digest, std::time::Instant::now(), Arc::clone(&parsed)));
+    }
+    Some(parsed)
+}
+
 /// Merges the cached effective build into `model`.
 pub fn apply_maven_cache(root: &Path, cache_dir: &Path, model: &mut MavenModel) {
-    let Some(cache) = read_cache::<MavenCache>(cache_dir, MAVEN_CACHE) else { return };
+    let Some(cache) = recent_maven(cache_dir) else { return };
     if cache.version != MAVEN_CACHE_VERSION {
         return; // built by an older IDE: what it holds no longer matches the model
     }
     model.synced_at = Some(cache.at_ms);
-    model.sync_error = cache.error;
+    model.sync_error = cache.error.clone();
     // Keep an older cache usable, but include it in the next workspace reload until options are hashed.
     model.untracked_inputs |= cache.option_hash.is_none();
     // Another JDK can switch profiles of the same build files.
-    let changed = cache.hash != hash_files(&maven::build_files(root, model))
-        || cache.jdk_activations.is_some_and(|jdks| jdks != model.jdk_activations)
-        || cache.option_hash.is_some_and(|hash| hash != hash_files(&model.option_files));
+    let poms = cache.hash != hash_files(&maven::build_files(root, model));
+    let jdk = cache.jdk_activations.as_ref().is_some_and(|jdks| jdks != &model.jdk_activations);
+    let options = cache.option_hash.as_ref().is_some_and(|hash| *hash != hash_files(&model.option_files));
+    let changed = poms || jdk || options;
+    if changed {
+        tracing::info!(poms, jdk, options, "Maven model inputs changed");
+    }
     model.stale = !cache.verbose || changed;
     // A cache older than the current build files: its effective-POM plugins and
     // resolved dependencies would hide what the POMs declare now (a just added
@@ -856,6 +917,26 @@ fn lock_sbt_build(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn maven_checkout_line_endings_and_cache_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let files = [dir.join("pom.xml")];
+        std::fs::write(&files[0], "<project>\r\n</project>").unwrap();
+        let first = super::hash_files(&files);
+        std::fs::write(&files[0], "<project>\n</project>").unwrap();
+        assert_eq!(first, super::hash_files(&files));
+        std::fs::write(&files[0], "<project><version>2</version></project>").unwrap();
+        assert_ne!(first, super::hash_files(&files));
+        for key in ["a", "a", "b"] {
+            let model = super::MavenCache { hash: key.into(), ..Default::default() };
+            super::write_cache(dir, super::MAVEN_CACHE, &model).unwrap();
+            assert_eq!(super::recent_maven(dir).unwrap().hash, key);
+        }
+        std::fs::write(dir.join(super::MAVEN_CACHE), "bad").unwrap();
+        assert!(super::recent_maven(dir).is_none());
+    }
+
     use super::*;
 
     #[cfg(unix)]

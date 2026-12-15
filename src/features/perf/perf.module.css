@@ -1,3 +1,24 @@
+.history {
+  margin: 4px 0;
+}
+.history summary {
+  cursor: pointer;
+  padding: 4px 12px;
+  color: var(--fg-secondary);
+}
+.series {
+  width: 96px;
+  font-size: var(--fs-small);
+}
+.trend {
+  width: 160px;
+  max-width: 46%;
+  height: 28px;
+  color: var(--fg-emphasis);
+}
+.history .hint {
+  margin: 5px 0;
+}
 .indicator {
   gap: var(--space-1-5);
 }

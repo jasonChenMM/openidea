@@ -22,6 +22,7 @@ import {
   summarizeMemory,
   type BreakdownRow,
 } from "./memory";
+import { ResourceHistory } from "./ResourceHistory";
 import { startPolling } from "./poll";
 import { METRICS_INTERVAL_MS, refreshMetrics, usePerf } from "./store";
 import styles from "./perf.module.css";
@@ -153,6 +154,7 @@ export function MemoryDetails({ metrics: m }: { metrics: AppMetrics }) {
         <span>{tx("IDE and language servers")}</span>
         <strong>{formatSize(ideBytes(summary))}</strong>
       </div>
+      <ResourceHistory />
       {windows && <div className={styles.hint}>{tx("Windows private commit · 100% CPU per core")}</div>}
       {project?.trusted && !isRemoteWindow() && (
         <div className={styles.policy}>
@@ -215,7 +217,7 @@ export function MemoryDetails({ metrics: m }: { metrics: AppMetrics }) {
           value={tx`${s.trees} / ${s.documents} docs · ${formatBytes(s.treeTextBytes)}`}
         />
         <Row
-          label="Parses (hit / incr. / full)"
+          label={tx("Parses (hit / incr. / full)")}
           value={`${formatCount(s.hits)} / ${formatCount(s.incrementalParses)} / ${formatCount(s.fullParses)}`}
         />
       </div>

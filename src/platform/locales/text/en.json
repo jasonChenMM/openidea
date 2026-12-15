@@ -1,4 +1,9 @@
 {
+  "Resource trends · last 10 minutes": "Resource trends · last 10 minutes",
+  "IDE + servers": "IDE + servers",
+  "Each row scales independently. Gaps indicate missing samples.": "Each row scales independently. Gaps indicate missing samples.",
+  "Recent tasks · 0.5 s or longer": "Recent tasks · 0.5 s or longer",
+  "Syncing Maven projects": "Syncing Maven projects",
   "Backend": "Backend",
   "Web content": "Web content",
   "Networking": "Networking",
