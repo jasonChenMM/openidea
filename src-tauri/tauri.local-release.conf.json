@@ -1,0 +1,9 @@
+{
+  "version": "0.1.60+local.1",
+  "identifier": "local.openidea.desktop",
+  "plugins": {
+    "updater": {
+      "endpoints": []
+    }
+  }
+}

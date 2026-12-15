@@ -1,4 +1,5 @@
 /** Memory breakdown from `AppMetrics.memory`: totals per group and the popup sections. */
+import { tx } from "@/platform/i18n";
 import type { AppMetrics, MemoryCategory, ProcessMemory } from "@/platform/ipc";
 import { formatBytes, formatPercent, formatSize } from "./format";
 
@@ -26,16 +27,20 @@ export function summarizeMemory(m: Pick<AppMetrics, "memory" | "rssBytes"> | nul
   return { app, languageServers, processes, total: parts.length ? parts.reduce((a, b) => a + b, 0) : null };
 }
 
-/** Status bar text: `OpenIDEA 560M` (no denominator: there is no heap limit to compare with). */
+/** Include language services but keep launched programs out of the IDE figure. */
+export function ideBytes(s: MemorySummary): number | null {
+  return s.app == null ? s.languageServers : s.app + (s.languageServers ?? 0);
+}
+
 export function indicatorLabel(s: MemorySummary): string {
-  return s.app == null ? "OpenIDEA –" : `OpenIDEA ${formatBytes(s.app)}`;
+  return `OpenIDEA ${formatBytes(ideBytes(s))}`;
 }
 
 /** Status bar tooltip: `OpenIDEA 560 MB · language servers 1.1 GB · processes 80 MB`. */
 export function indicatorTooltip(s: MemorySummary): string {
   const parts = [`OpenIDEA ${formatSize(s.app)}`];
-  if (s.languageServers != null) parts.push(`language servers ${formatSize(s.languageServers)}`);
-  if (s.processes != null) parts.push(`processes ${formatSize(s.processes)}`);
+  if (s.languageServers != null) parts.push(tx`language servers ${formatSize(s.languageServers)}`);
+  if (s.processes != null) parts.push(tx`processes ${formatSize(s.processes)}`);
   return parts.join(" · ");
 }
 
@@ -77,12 +82,13 @@ export function memorySections(rows: ProcessMemory[]): BreakdownSection[] {
     if (!items.length) return [];
     return [
       {
-        title,
+        title: category === "app" ? title : tx(title),
         total: formatSize(sum(items)),
         cpu: formatPercent(cpuSum(items)),
         rows: items.map((r, i) => ({
           key: `${category}:${i}:${r.label}`,
-          label: r.label,
+          label:
+            category === "app" && ["Backend", "Web content", "Networking"].includes(r.label) ? tx(r.label) : r.label,
           detail: r.detail,
           value: formatSize(r.bytes),
           cpu: formatPercent(r.cpuPercent),

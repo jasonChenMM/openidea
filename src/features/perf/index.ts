@@ -2,13 +2,14 @@
 import { registerActions } from "@/platform/actions";
 import { registerOverlay, registerStatusItem } from "@/workbench/contributions";
 import { perfActions } from "./actions";
+import { activateJavaIdle } from "./javaIdle";
 import { MEMORY_WIDGET, MemoryStatus } from "./MemoryStatus";
 import { PerfOverlay } from "./PerfOverlay";
 
 export function activate(): () => void {
   const disposers = [
     registerActions(perfActions()),
-    // Far right and hidden by default, like IDEA's memory indicator.
+    activateJavaIdle(),
     registerStatusItem({ ...MEMORY_WIDGET, align: "right", priority: 100, component: MemoryStatus }),
     registerOverlay({ id: "perf.overlay", component: PerfOverlay }),
   ];

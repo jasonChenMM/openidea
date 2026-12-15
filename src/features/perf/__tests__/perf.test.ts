@@ -165,7 +165,10 @@ describe("memory breakdown", () => {
   it("sums per group and labels the indicator without a fake denominator", () => {
     const s = summarizeMemory({ memory: rows, rssBytes: 1 });
     expect(s).toEqual({ app: 520 * MB, languageServers: 1126 * MB, processes: null, total: 1646 * MB });
-    expect(indicatorLabel(s)).toBe("OpenIDEA 520M");
+    expect(indicatorLabel(s)).toBe("OpenIDEA 1.6G");
+    expect(indicatorLabel(summarizeMemory({ memory: [...rows, row("process", "BMS", 1300)], rssBytes: null }))).toBe(
+      "OpenIDEA 1.6G",
+    );
     expect(indicatorTooltip(s)).toBe("OpenIDEA 520 MB · language servers 1.1 GB");
   });
 

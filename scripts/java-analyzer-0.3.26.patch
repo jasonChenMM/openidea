@@ -1,0 +1,187 @@
+diff --git a/crates/java-analyzer/src/global_state.rs b/crates/java-analyzer/src/global_state.rs
+index 3db7c1e..af0be4c 100644
+--- a/crates/java-analyzer/src/global_state.rs
++++ b/crates/java-analyzer/src/global_state.rs
+@@ -38,6 +38,7 @@ pub enum Task {
+         version: Option<i32>,
+         diagnostics: Vec<lsp_types::Diagnostic>,
+     },
++    ImportStage(String),
+     ProjectLoaded(Box<ProjectLoad>),
+     Primed {
+         files: usize,
+@@ -443,6 +444,21 @@ impl GlobalState {
+         });
+     }
+ 
++    fn import_stage(&self, message: String) {
++        if self.config.work_done_progress {
++            self.notify::<lsp_types::notification::Progress>(lsp_types::ProgressParams {
++                token: lsp_types::NumberOrString::String(LOAD_TOKEN.to_owned()),
++                value: lsp_types::ProgressParamsValue::WorkDone(
++                    lsp_types::WorkDoneProgress::Report(lsp_types::WorkDoneProgressReport {
++                        message: Some(message),
++                        cancellable: None,
++                        percentage: None,
++                    }),
++                ),
++            });
++        }
++    }
++
+     fn end_progress(&self, token: &str, message: Option<String>) {
+         if !self.config.work_done_progress {
+             return;
+@@ -1364,11 +1380,34 @@ impl GlobalState {
+         let spawned = std::thread::Builder::new()
+             .name("ja-project-load".to_owned())
+             .spawn(move || {
++                let report = |message| {
++                    let _ = tx.send(Task::ImportStage(message));
++                };
++                report(
++                    base_db::trs!("解析模块和依赖", "Resolving modules and dependencies")
++                        .to_owned(),
++                );
+                 let project = project_model::load_projects(&roots, &options);
++                report(base_db::tr!(
++                    "构建类路径 · {} 个模块，{} 个依赖",
++                    "Building classpath · {} modules, {} dependencies",
++                    project.graph.modules.len(),
++                    project.graph.libraries.len()
++                ));
+                 let class_path = project_model::build_class_path(&project.graph);
+                 let encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings())
+                     .with_fallback(fallback_encoding);
++                report(base_db::tr!(
++                    "读取 Java 源码 · {} 个模块",
++                    "Reading Java sources · {} modules",
++                    project.graph.modules.len()
++                ));
+                 let files = vfs::load_java_files(&project.graph.all_source_roots(), &encodings);
++                report(base_db::tr!(
++                    "读取配置 · {} 个源文件",
++                    "Reading configuration · {} source files",
++                    files.len()
++                ));
+                 let module_roots: Vec<PathBuf> = project
+                     .graph
+                     .modules
+@@ -1553,8 +1592,23 @@ impl GlobalState {
+             files,
+             configs,
+         } = load;
++        self.import_stage(base_db::tr!(
++            "建立索引 · {} 个源文件",
++            "Indexing · {} source files",
++            files.len()
++        ));
++        let mut failures = Vec::new();
+         for message in &project.messages {
+-            self.show_message(lsp_types::MessageType::WARNING, message.clone());
++            if message.starts_with("调用 mvn 解析 ")
++                || message.starts_with("Running mvn to resolve the dependencies of ")
++            {
++                failures.push(message.as_str());
++            } else {
++                self.show_message(lsp_types::MessageType::WARNING, message.clone());
++            }
++        }
++        if !failures.is_empty() {
++            self.show_message(lsp_types::MessageType::WARNING, failures.join("\n"));
+         }
+         tracing::info!(
+             "工程导入完成: {:?}, {} 个模块, {} 个依赖, {} 个源文件, {} 个二进制类",
+@@ -1674,6 +1728,7 @@ impl GlobalState {
+                     },
+                 );
+             }
++            Task::ImportStage(message) => self.import_stage(message),
+             Task::ProjectLoaded(load) => self.on_project_loaded(*load),
+             Task::SourcesDownloaded { jar, sources } => {
+                 self.downloading_sources = false;
+diff --git a/crates/project-model/src/maven.rs b/crates/project-model/src/maven.rs
+index 862c643..0fed252 100644
+--- a/crates/project-model/src/maven.rs
++++ b/crates/project-model/src/maven.rs
+@@ -463,8 +463,19 @@ fn normalize(path: &Path) -> PathBuf {
+     res
+ }
+ 
++// Cache only the parsed, path-independent model. Compare the full XML, even for
++// same-size edits with unchanged timestamps. Profiles depend on JDK and local files.
++static POM_CACHE: LazyLock<Mutex<FxHashMap<String, RawPom>>> =
++    LazyLock::new(|| Mutex::new(FxHashMap::default()));
++
+ fn read_raw_pom(path: &Path) -> Option<RawPom> {
+     let content = xml::read(path)?;
++    let cacheable = content.len() <= 16 * 1024;
++    if cacheable {
++        if let Some(hit) = POM_CACHE.lock().ok().and_then(|c| c.get(&content).cloned()) {
++            return Some(hit);
++        }
++    }
+     let root = xml::parse(&content)?;
+     if root.name != "project" {
+         return None;
+@@ -485,6 +496,11 @@ fn read_raw_pom(path: &Path) -> Option<RawPom> {
+         });
+     }
+     read_common(&root, &mut pom);
++    // Maven model expression used by plugins such as JaCoCo.
++    if let Some(version) = root.child("prerequisites").and_then(|n| text(n, "maven")) {
++        pom.properties
++            .push(("project.prerequisites.maven".into(), version));
++    }
+     if let Some(relocation) = root.path(&["distributionManagement", "relocation"]) {
+         let relocation = RawRelocation {
+             group: text(relocation, "groupId"),
+@@ -531,6 +547,13 @@ fn read_raw_pom(path: &Path) -> Option<RawPom> {
+             merge_profile_deps(&mut pom.deps, deps);
+             merge_profile_deps(&mut pom.managed, managed);
+         }
++    } else if cacheable {
++        if let Ok(mut cache) = POM_CACHE.lock() {
++            // Bound retained XML to 4 MiB. Prefer the first (workspace) models.
++            if cache.len() < 256 {
++                cache.insert(content, pom.clone());
++            }
++        }
+     }
+     Some(pom)
+ }
+@@ -3671,6 +3694,34 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&dir);
+     }
+ 
++    #[test]
++    fn cached_pom_observes_equal_size_edits() {
++        let path = temp_dir("pom-cache").join("pom.xml");
++        for name in ["one", "one", "two"] {
++            write(&path, &pom("g", name, ""));
++            assert_eq!(read_raw_pom(&path).unwrap().artifact, name);
++        }
++    }
++
++    #[test]
++    fn prerequisite_version_resolves_without_maven() {
++        let dir = temp_dir("prerequisite-version");
++        let repo = dir.join("repo");
++        install(&repo, "report", "");
++        let path = dir.join("pom.xml");
++        let dep = dep("report", "").replace(">1<", ">${project.prerequisites.maven}<");
++        write(
++            &path,
++            &pom("g", "plugin", &dep).replace(
++                "</project>",
++                "<prerequisites><maven>1</maven></prerequisites></project>",
++            ),
++        );
++        let (graph, missing) = import_once(&[path], &repo, None);
++        assert!(missing.is_empty());
++        assert_eq!(graph.libraries.len(), 1);
++    }
++
+     #[test]
+     fn pom_is_decoded_with_its_declared_encoding() {
+         let dir = temp_dir("pom-charset");

@@ -7,6 +7,7 @@ import { formatSize } from "./format";
 import { MEMORY_WIDGET } from "./MemoryStatus";
 import { clearCaches, refreshMetrics, usePerf } from "./store";
 import { tx } from "@/platform/i18n";
+import { sleepJava, wakeJava, useJavaIdle } from "./javaIdle";
 
 function memoryIndicatorShown(): boolean {
   const overrides = useProject.getState().settings?.appearance?.statusBarWidgets;
@@ -15,6 +16,14 @@ function memoryIndicatorShown(): boolean {
 
 export function perfActions(): Action[] {
   return [
+    {
+      id: "perf.toggleJavaSleep",
+      title: "Pause or resume Java analysis",
+      category: "Help",
+      keywords: ["memory", "java-analyzer", "sleep"],
+      enabled: () => !!useProject.getState().project && !useJavaIdle.getState().pending,
+      run: () => (useJavaIdle.getState().sleeping ? wakeJava() : sleepJava()),
+    },
     {
       id: "perf.clearCaches",
       title: "Clear Caches",

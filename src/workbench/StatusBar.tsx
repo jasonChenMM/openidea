@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, useEffect, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import clsx from "clsx";
 import { useProject } from "@/platform/project";
@@ -353,8 +353,15 @@ export function TaskStatus() {
         className={styles.task}
       >
         <span className={styles.taskTitle}>
-          <T>{current.scan?.paused ? "Indexing Paused" : current.title}</T>
+          <T>
+            {current.scan?.paused
+              ? "Indexing Paused"
+              : isJavaImport(current) && current.message
+                ? current.message
+                : current.title}
+          </T>
         </span>
+        {isJavaImport(current) && <ImportElapsed key={current.id} startedAt={current.startedAt} />}
         {openingProject ? (
           bar
         ) : (
@@ -370,6 +377,24 @@ export function TaskStatus() {
       </BarButton>
     </>
   );
+}
+
+function ImportElapsed({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const seconds = Math.max(0, Math.floor((now - startedAt) / 1000));
+  return (
+    <span className={styles.taskMore}>
+      {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}
+    </span>
+  );
+}
+
+function isJavaImport(t: BackgroundTask) {
+  return t.title === "导入工程" || t.title === "Importing project";
 }
 
 export function BackgroundTasksHost() {
@@ -421,6 +446,7 @@ export function BackgroundTasksHost() {
               <li key={t.id} className={styles.taskRow}>
                 <div className={styles.taskRowTitle}>
                   <T>{t.scan?.paused ? "Indexing Paused" : t.title}</T>
+                  {isJavaImport(t) && !t.done && <ImportElapsed startedAt={t.startedAt} />}
                 </div>
                 {t.message && <div className={styles.taskMessage}>{t.message}</div>}
                 <div className={styles.taskRowProgress}>

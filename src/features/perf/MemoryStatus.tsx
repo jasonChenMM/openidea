@@ -6,30 +6,38 @@
  */
 import { useEffect, useRef } from "react";
 import clsx from "clsx";
-import { BarButton, Button, IconButton, Popup, T } from "@/ui";
+import { BarButton, Button, IconButton, Popup, Select, T } from "@/ui";
+import { useProject } from "@/platform/project";
+import { usePlatform } from "@/platform/platformInfo";
+import { isRemoteWindow } from "@/platform/remote";
+import { setDelay, useJavaIdle } from "./javaIdle";
 import { executeAction } from "@/platform/actions";
 import { call, commands, isTauri, type AppMetrics } from "@/platform/ipc";
 import { formatBytes, formatCount, formatMs, formatSize, formatUptime } from "./format";
-import { indicatorLabel, indicatorTooltip, memorySections, summarizeMemory, type BreakdownRow } from "./memory";
+import {
+  ideBytes,
+  indicatorLabel,
+  indicatorTooltip,
+  memorySections,
+  summarizeMemory,
+  type BreakdownRow,
+} from "./memory";
 import { startPolling } from "./poll";
 import { METRICS_INTERVAL_MS, refreshMetrics, usePerf } from "./store";
 import styles from "./perf.module.css";
-import { tx } from "@/platform/i18n";
+import { tx, useTx } from "@/platform/i18n";
 
-/** Status bar widget id (hidden by default, toggled from the status bar context menu). */
-export const MEMORY_WIDGET = { id: "perf.memory", title: "Memory Indicator", defaultVisible: false } as const;
+export const MEMORY_WIDGET = { id: "perf.memory", title: "Memory Indicator", defaultVisible: true } as const;
 
 export function MemoryStatus() {
+  const tx = useTx();
   const metrics = usePerf((s) => s.metrics);
   const open = usePerf((s) => s.popupOpen);
   const ref = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!isTauri()) return;
-    return startPolling(() => void refreshMetrics(), { intervalMs: METRICS_INTERVAL_MS });
-  }, []);
-  useEffect(() => {
-    if (open) void refreshMetrics();
+    return startPolling(() => void refreshMetrics(), { intervalMs: open ? METRICS_INTERVAL_MS : 30000 });
   }, [open]);
 
   if (!metrics) return null;
@@ -54,7 +62,7 @@ export function MemoryStatus() {
         placement="top-end"
         offset={6}
         onClose={() => usePerf.setState({ popupOpen: false })}
-        aria-label="Memory and diagnostics"
+        aria-label={tx("Memory and diagnostics")}
       >
         <MemoryDetails metrics={metrics} />
       </Popup>
@@ -117,6 +125,10 @@ function ProcessRow({ row }: { row: BreakdownRow }) {
 }
 
 export function MemoryDetails({ metrics: m }: { metrics: AppMetrics }) {
+  const tx = useTx();
+  const windows = usePlatform((s) => s.os === "windows");
+  const idle = useJavaIdle();
+  const project = useProject((s) => s.project);
   const error = usePerf((s) => s.error);
   const s = m.syntax;
   const summary = summarizeMemory(m);
@@ -124,15 +136,51 @@ export function MemoryDetails({ metrics: m }: { metrics: AppMetrics }) {
   return (
     <div className={styles.panel}>
       <div className={clsx(styles.header, styles.columns)}>
-        <span className={styles.groupTitle}>{tx("Memory & Diagnostics")}</span>
+        <span className={styles.groupTitle} title={tx("Memory & Diagnostics")}>
+          {tx("Resource Monitor")}
+        </span>
         <span className={styles.cpu}>
-          <T>CPU</T>
+          <span title={tx("100% equals one CPU core")}>
+            <T>CPU</T>
+          </span>
         </span>
         <span className={styles.memory}>
           <T>Memory</T>
         </span>
         <span className={styles.end} />
       </div>
+      <div className={styles.summary}>
+        <span>{tx("IDE and language servers")}</span>
+        <strong>{formatSize(ideBytes(summary))}</strong>
+      </div>
+      {windows && <div className={styles.hint}>{tx("Windows private commit · 100% CPU per core")}</div>}
+      {project?.trusted && !isRemoteWindow() && (
+        <div className={styles.policy}>
+          <div className={styles.row}>
+            <span className={styles.label}>{tx("Java analysis")}</span>
+            <Button size="small" disabled={idle.pending} onClick={() => void executeAction("perf.toggleJavaSleep")}>
+              {idle.sleeping ? tx("Resume Java analysis") : tx("Pause Java analysis")}
+            </Button>
+          </div>
+          <div className={styles.row}>
+            <span className={styles.label}>{tx("Pause in background after")}</span>
+            <Select
+              value={idle.delay}
+              aria-label={tx("Pause in background after")}
+              onChange={setDelay}
+              options={[
+                { value: "0", label: tx("Never") },
+                { value: "5", label: tx("5 min") },
+                { value: "15", label: tx("15 min") },
+                { value: "30", label: tx("30 min") },
+              ]}
+            />
+          </div>
+          <div className={styles.hint}>
+            {idle.message ?? tx("Only this project. Java resumes on Java editor activity or manual resume.")}
+          </div>
+        </div>
+      )}
       {sections.map((sec) => (
         <div key={sec.title} className={styles.section} aria-label={sec.title} role="group">
           <div className={clsx(styles.groupRow, styles.processRow)}>
@@ -153,32 +201,35 @@ export function MemoryDetails({ metrics: m }: { metrics: AppMetrics }) {
           </span>
           <span className={styles.value}>{formatSize(summary.total)}</span>
         </div>
-        <Row label="Physical memory" value={formatSize(m.totalMemoryBytes)} />
-        {m.heapBytes != null && <Row label="Backend malloc in use" value={formatBytes(m.heapBytes)} />}
+        <Row label={tx("Physical memory")} value={formatSize(m.totalMemoryBytes)} />
+        {m.heapBytes != null && <Row label={tx("Backend malloc in use")} value={formatBytes(m.heapBytes)} />}
       </div>
       <div className={styles.section}>
-        <Row label="Open documents" value={formatCount(m.openDocuments)} />
+        <Row label={tx("Open documents")} value={formatCount(m.openDocuments)} />
         <Row
-          label={m.indexing ? "Index (indexing…)" : "Index"}
-          value={`${formatCount(m.indexFiles)} files · ${formatCount(m.indexSymbols)} symbols`}
+          label={m.indexing ? tx("Index (indexing…)") : tx("Index")}
+          value={tx`${formatCount(m.indexFiles)} files · ${formatCount(m.indexSymbols)} symbols`}
         />
-        <Row label="Syntax trees" value={`${s.trees} / ${s.documents} docs · ${formatBytes(s.treeTextBytes)}`} />
+        <Row
+          label={tx("Syntax trees")}
+          value={tx`${s.trees} / ${s.documents} docs · ${formatBytes(s.treeTextBytes)}`}
+        />
         <Row
           label="Parses (hit / incr. / full)"
           value={`${formatCount(s.hits)} / ${formatCount(s.incrementalParses)} / ${formatCount(s.fullParses)}`}
         />
       </div>
       <div className={styles.section}>
-        <Row label="Uptime" value={formatUptime(m.uptimeMs)} />
-        <Row label="Process → main" value={formatMs(m.startup.processToMainMs)} />
-        <Row label="Process → backend ready" value={formatMs(m.startup.processToSetupMs)} />
-        <Row label="Backend set-up" value={formatMs(m.startup.setupMs)} />
-        <Row label="Process → first IPC" value={formatMs(m.startup.firstIpcMs)} />
+        <Row label={tx("Uptime")} value={formatUptime(m.uptimeMs)} />
+        <Row label={tx("Process → main")} value={formatMs(m.startup.processToMainMs)} />
+        <Row label={tx("Process → backend ready")} value={formatMs(m.startup.processToSetupMs)} />
+        <Row label={tx("Backend set-up")} value={formatMs(m.startup.setupMs)} />
+        <Row label={tx("Process → first IPC")} value={formatMs(m.startup.firstIpcMs)} />
       </div>
       {error && <div className={styles.error}>{error}</div>}
       <div className={styles.actions}>
-        <Button size="small" icon="trash" onClick={() => void executeAction("file.invalidateCaches")}>
-          <T>Clear caches</T>
+        <Button size="small" icon="trash" onClick={() => void executeAction("perf.clearCaches")}>
+          <T>Release memory caches</T>
         </Button>
       </div>
     </div>

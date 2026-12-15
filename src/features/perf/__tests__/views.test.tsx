@@ -2,6 +2,8 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { describe, expect, it } from "vitest";
 import type { AppMetrics } from "@/platform/ipc";
+import { setLocale } from "@/platform/i18n";
+import { indicatorTooltip, summarizeMemory } from "../memory";
 import { MemoryDetails } from "../MemoryStatus";
 import { PerfOverlay } from "../PerfOverlay";
 import { usePerf } from "../store";
@@ -39,6 +41,32 @@ const metrics: AppMetrics = {
 };
 
 describe("perf views", () => {
+  it("localizes metrics and keeps executable names intact", async () => {
+    await setLocale("zh");
+    try {
+      render(<MemoryDetails metrics={metrics} />);
+      for (const label of [
+        "后端进程",
+        "网页内容",
+        "语言服务器",
+        "调试适配器和进程",
+        "物理内存",
+        "打开的文档",
+        "索引",
+        "1,234 个文件 · 56,789 个符号",
+        "2 棵 / 4 个文档 · 2M",
+        "启动至主函数",
+        "启动至首次进程间通信",
+        "jdtls",
+      ]) {
+        expect(screen.getByText(label)).toBeTruthy();
+      }
+      expect(indicatorTooltip(summarizeMemory(metrics))).toBe("OpenIDEA 360 MB · 语言服务器 900 MB · 其他进程 30 MB");
+    } finally {
+      await setLocale("en");
+    }
+  });
+
   it("renders memory details", () => {
     render(<MemoryDetails metrics={metrics} />);
     const openidea = screen.getByRole("group", { name: "OpenIDEA" });
@@ -57,7 +85,8 @@ describe("perf views", () => {
     expect(screen.getByText("640 ms")).toBeTruthy();
     expect(screen.getByText("Backend malloc in use")).toBeTruthy();
     expect(screen.getByText("40 ms")).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Clear caches/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Release memory caches/ })).toBeTruthy();
+    expect(screen.getByText("1.2 GB")).toBeTruthy();
     expect(openidea.textContent).toContain("5.3%");
     expect(servers.textContent).toContain("0%");
     expect(screen.getByTitle("PID 20 · 2 processes")).toBeTruthy();
@@ -92,6 +121,7 @@ describe("perf views", () => {
 
   it("registers stable action ids", () => {
     expect(perfActions().map((a) => a.id)).toEqual([
+      "perf.toggleJavaSleep",
       "perf.clearCaches",
       "perf.showMemory",
       "perf.toggleMemoryIndicator",

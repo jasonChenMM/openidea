@@ -169,6 +169,21 @@ describe("cancelling", () => {
     expect(task("sync")).toBeUndefined();
   });
 
+  it("shows the current Java import phase and elapsed time without inventing a percentage", () => {
+    vi.useFakeTimers();
+    try {
+      upsertTask({ id: "java", title: "导入工程", message: "解析模块和依赖", fraction: null, done: false });
+      render(<TaskStatus />);
+      expect(screen.getByText("解析模块和依赖")).toBeTruthy();
+      act(() => {
+        vi.advanceTimersByTime(61000);
+      });
+      expect(screen.getByText("1:01")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("the popup's cancel buttons: working, Cancelling…, and disabled with the reason", () => {
     const cancel = vi.fn();
     upsertTask({ id: "dl", title: "Downloading JDK 25", message: null, fraction: null, done: false, cancel });

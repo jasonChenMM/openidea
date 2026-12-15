@@ -47,14 +47,12 @@ const groupLabels = (nodes: ReturnType<typeof buildChangeTree>) => nodes.map((n)
 
 describe("the active changelist", () => {
   it("comes first, the other lists follow by name, Unversioned Files last", () => {
-    expect(groupLabels(buildChangeTree(status, "/p", false, lists))).toEqual([
-      "更改",
-      "Default Changelist",
-      "task 9",
-      "Task 10",
-      "不提交",
-      "Unversioned Files",
-    ]);
+    // Chinese and English locales order Han and Latin names differently.
+    const labels = groupLabels(buildChangeTree(status, "/p", false, lists));
+    const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+    const others = ["Task 10", "不提交", "task 9", "Default Changelist"].sort(byName.compare);
+    expect(labels).toEqual(["更改", ...others, "Unversioned Files"]);
+    expect(labels.indexOf("task 9")).toBeLessThan(labels.indexOf("Task 10"));
   });
 
   describe("in the Commit tool window", () => {
