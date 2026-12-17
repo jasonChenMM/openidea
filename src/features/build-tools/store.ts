@@ -41,6 +41,7 @@ import {
 } from "./model";
 
 export interface BuildSettings {
+  manualMavenReload?: boolean;
   maven: MavenRunOptions;
   gradle: GradleRunOptions;
   /** Unlinked `pom.xml` files (project-relative) whose "not loaded" banner was skipped, with their subfolders. */
@@ -119,6 +120,7 @@ export function readSettings(root: string): BuildSettings {
   try {
     const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY + root) ?? "null") as Partial<BuildSettings> | null;
     return {
+      manualMavenReload: raw?.manualMavenReload === true,
       maven: { ...DEFAULT_SETTINGS.maven, ...raw?.maven, profiles: { ...raw?.maven?.profiles } },
       gradle: { ...DEFAULT_SETTINGS.gradle, ...raw?.gradle },
       skippedPoms: Array.isArray(raw?.skippedPoms) ? raw.skippedPoms.filter((p) => typeof p === "string") : [],
@@ -307,7 +309,7 @@ async function readModel(recheck: boolean): Promise<void> {
       followUp = false;
       // The automatic reload's own conditions; a reload started by hand arms its follow-up only when they hold too.
       const reloads = !!maven?.stale && maven.syncedAt !== null && roots?.length !== 0;
-      if (reloads && !running) void syncTool("maven", null, roots);
+      if (reloads && !running && !useBuild.getState().settings.manualMavenReload) void syncTool("maven", null, roots);
       // The running reload skips members outside its list: pick them up once it ends.
       // A follow-up that finds another reload running hands itself to that one.
       else if (

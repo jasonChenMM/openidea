@@ -88,6 +88,7 @@ import {
   renameBranch,
 } from "../branchOps";
 import { useVcs } from "../store";
+import * as vcsStore from "../store";
 import { useProject } from "@/platform/project";
 import { useRemote } from "@/platform/remote";
 
@@ -702,6 +703,19 @@ describe("recent branches", () => {
       });
       return ok({ kind: "done" });
     });
+
+  it("finishes a local switch without waiting for the single status refresh", async () => {
+    const refresh = vi.spyOn(vcsStore, "refreshNow").mockImplementation(() => new Promise<void>(() => {}));
+    try {
+      mocks.checkout.mockResolvedValue(ok({ kind: "done" }));
+      await checkoutBranch(local("develop"));
+      expect(refresh).toHaveBeenCalledTimes(1);
+      expect(recentBranches("/p/front")).toEqual(["develop", "feature/ui"]);
+      expect(mocks.notify).toHaveBeenCalledWith(expect.objectContaining({ title: "Checked out develop" }));
+    } finally {
+      refresh.mockRestore();
+    }
+  });
 
   it("are kept per repository, not per project", async () => {
     useVcs.setState({

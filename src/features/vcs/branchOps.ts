@@ -172,6 +172,7 @@ async function performCheckout(
         ? { checkout: await call(commands.vcsCheckout(repo, rev, false, opts, batch?.id ?? null)), result: true }
         : undefined,
     !batch,
+    !batch && rev.startsWith("refs/heads/"),
   );
   return result === true;
 }
@@ -183,6 +184,7 @@ async function reviewCheckout<T>(
   choose: LocalChangesBatch["choose"],
   attempt: (options: CheckoutOptions) => Promise<{ checkout: CheckoutOutcome; result: T } | undefined>,
   reportSuccess: boolean,
+  knownLocalBranch = false,
 ): Promise<T | undefined> {
   let options: CheckoutOptions = { mode: "normal", diverged: null };
   for (;;) {
@@ -194,6 +196,13 @@ async function reviewCheckout<T>(
       return undefined;
     }
     const { checkout: outcome, result } = response;
+    // A standalone local checkout already knows its target. Let Changes refresh
+    // in the background. Remote names, rollback and conflicts need the new HEAD.
+    if (knownLocalBranch && outcome.kind === "done") {
+      void refreshNow();
+      if (reportSuccess) notifications().notify({ group: "vcs", level: "info", title: success() });
+      return result;
+    }
     // `success` may name the branch now checked out.
     if (outcome.kind === "done" || outcome.kind === "conflicts" || outcome.kind === "restoreFailed") {
       // oxlint-disable-next-line no-await-in-loop -- refresh state before dispatching this outcome
@@ -317,11 +326,11 @@ export async function checkoutBranch(branch: NamedBranch, repo = currentRepo()) 
     if (!check || useProject.getState().project !== project) return;
     if (check.conflict) return newBranch(branch, repo);
   }
-  const ok = await performCheckout(branchRef(name, remote), () => `Checked out ${head() ?? name}`, repo);
+  const target = () => (remote ? (head() ?? name) : name);
+  const ok = await performCheckout(branchRef(name, remote), () => `Checked out ${target()}`, repo);
   if (ok && useProject.getState().project === project) {
     rememberBranch(previous, root);
-    await refreshNow();
-    rememberBranch(head(), root);
+    rememberBranch(target(), root);
   }
 }
 

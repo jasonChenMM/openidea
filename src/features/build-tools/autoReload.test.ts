@@ -8,6 +8,8 @@ import {
   loadModel,
   noteExternalBuildChange,
   noteIdeSave,
+  readSettings,
+  updateSettings,
   requestSync,
   syncTool,
   useBuild,
@@ -63,6 +65,25 @@ it("reloads a build made stale by a change outside the editor, not by an edit in
   expect(mocks.sync).toHaveBeenCalledTimes(1);
   expect(mocks.sync.mock.calls[0]![0]).toBe("maven");
   expect(useBuild.getState().model?.maven?.stale).toBe(true);
+});
+
+it("keeps external Maven changes visible for manual reload only in the selected project", async () => {
+  mocks.model.mockResolvedValue(model(true));
+  await loadModel();
+  updateSettings((s) => ({ ...s, manualMavenReload: true }));
+  try {
+    expect(readSettings("/p").manualMavenReload).toBe(true);
+    expect(readSettings("/other").manualMavenReload).toBeFalsy();
+    noteExternalBuildChange();
+    await loadModel();
+    expect(mocks.sync).not.toHaveBeenCalled();
+    expect(useBuild.getState().model?.maven?.stale).toBe(true);
+    mocks.sync.mockResolvedValueOnce(model(false));
+    await syncTool("maven");
+    expect(mocks.sync).toHaveBeenCalledTimes(1);
+  } finally {
+    updateSettings((s) => ({ ...s, manualMavenReload: false }));
+  }
 });
 
 it("leaves an up-to-date build alone after an external change", async () => {

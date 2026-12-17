@@ -5365,6 +5365,7 @@
   "Hourly": "Hourly",
   "Cron expression": "Cron expression",
   "One-shot": "One-shot",
+  "Manually reload external Maven changes": "Manually reload external Maven changes",
   "Manual only": "Manual only",
   "Accept edits": "Accept edits",
   "Edit workspace files without asking; ask before commands": "Edit workspace files without asking; ask before commands",

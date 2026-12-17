@@ -47,6 +47,7 @@ import {
   setProfile,
   syncTool,
   useBuild,
+  updateSettings,
 } from "./store";
 import styles from "./BuildTools.module.css";
 import { tx } from "@/platform/i18n";
@@ -426,6 +427,11 @@ function BuildToolView({ tool }: { tool: BuildTool }) {
             void editorService().openFile(node.project.projectRoot ? node.project.pom : `${root}/${node.project.pom}`),
         },
         { kind: "action", action: "maven.reload", label: "Reload All Maven Projects" },
+        {
+          label: tx("Manually reload external Maven changes"),
+          checked: !!useBuild.getState().settings.manualMavenReload,
+          run: () => updateSettings((s) => ({ ...s, manualMavenReload: !s.manualMavenReload })),
+        },
         {
           kind: "action",
           action: "maven.generateSources",

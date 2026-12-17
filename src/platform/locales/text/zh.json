@@ -4803,6 +4803,7 @@
   "No color": "无颜色",
   "Verify CA": "验证 CA",
   "Verify Full": "完全验证",
+  "Manually reload external Maven changes": "外部修改 POM 后手动同步（当前项目）",
   "Manual": "手动",
   "Name or pattern, e.g. app_*": "名称或模式，例如 app_*",
   "Schemas": "架构",
