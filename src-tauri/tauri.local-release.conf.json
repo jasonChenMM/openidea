@@ -1,6 +1,14 @@
 {
-  "version": "0.1.60+local.1",
   "identifier": "local.openidea.desktop",
+  "bundle": {
+    "targets": ["nsis"],
+    "createUpdaterArtifacts": false,
+    "windows": {
+      "nsis": {
+        "languages": ["SimpChinese", "English"]
+      }
+    }
+  },
   "plugins": {
     "updater": {
       "endpoints": []

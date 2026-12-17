@@ -1,26 +1,29 @@
-# OpenIDEA 本地 Windows 版
+# OpenIDEA Windows 发行版
 
-同一发布目录只使用一次。更新时创建新目录，保留上一版用于回退。构建目录位于仓库的 target 下，运行目录放在仓库外。
+使用三段式版本号，如 0.2.0，对应 Git 标签 v0.2.0。通过 `pnpm release:prepare 0.2.0` 同步 Rust、前端和 Tauri 的版本。后续发版时换成新的版本号。本地配置继承主配置中的版本号。
 
-在已准备好 Rust、MSVC、Node、pnpm、CMake 的 PowerShell 中进入仓库根目录。以下命令使用当前工作区源码并关闭上游更新端点。
+## Windows 安装向导
+
+在已安装 Rust、MSVC、Node、pnpm、CMake 的 Windows 环境中，从仓库根目录执行以下命令。
 
 ```powershell
-$ErrorActionPreference = 'Stop'
 pnpm install --frozen-lockfile
 if ($LASTEXITCODE) { throw 'Install failed' }
-pnpm build
-if ($LASTEXITCODE) { throw 'Frontend build failed' }
-# 子进程隔离分析器使用的 Cargo 构建参数。
-pwsh -NoProfile -File .\scripts\build-java-analyzer.ps1
-if ($LASTEXITCODE) { throw 'Analyzer build failed' }
-$env:TAURI_CONFIG = Get-Content .\src-tauri\tauri.local-release.conf.json -Raw
-try {
-    cargo build --release --locked -p openidea --bin openidea --features tauri/custom-protocol
-    if ($LASTEXITCODE) { throw 'Desktop build failed' }
-} finally {
-    Remove-Item Env:TAURI_CONFIG -ErrorAction SilentlyContinue
-}
-.\scripts\package-local-release.ps1 -Destination D:\program\OpenIDEA\0.1.60+local.1 -Analyzer .\target\java-analyzer-src\target\release\java-analyzer.exe
+pnpm exec tauri build --config src-tauri/tauri.local-release.conf.json --bundles nsis
+if ($LASTEXITCODE) { throw 'Installer build failed' }
 ```
 
-发布前核对 Windows 文件版本、压缩包清单和 SHA-256。使用项目副本检查首次启动、Java 依赖解析、Git 历史、文件对比与重启。不要把运行后的配置、凭证、项目历史或索引重新打包。应用内部分版本信息来自 Cargo 的上游基础版本，以 VERSION.txt 和 Windows 产品版本标识本地构建。
+使用项目现有的 Tauri NSIS 安装向导。安装程序位于 `target/release/bundle/nsis`。本地版本关闭上游更新端点。安装程序升级桌面应用，已有便携版首次使用安装向导时需选择原安装目录，以沿用 openidea.properties 和现有工具。安装前退出应用，备份配置。应用数据、凭证、项目历史和索引不得打包。
+
+## 可选的便携版归档
+
+仅在需要独立便携包时执行。使用全新的归档路径，不要指向运行中的安装目录。
+
+```powershell
+pwsh -NoProfile -File .\scripts\build-java-analyzer.ps1
+if ($LASTEXITCODE) { throw 'Analyzer build failed' }
+$version = (Get-Content .\src-tauri\tauri.conf.json -Raw | ConvertFrom-Json).version
+.\scripts\package-local-release.ps1 -Destination ".\target\portable\$version" -Analyzer .\target\java-analyzer-src\target\release\java-analyzer.exe
+```
+
+发布前核对 Windows 文件版本、文件清单和 SHA-256。使用隔离副本检查首次安装、原地更新、Java 依赖解析、Git 历史、文件对比和重启。

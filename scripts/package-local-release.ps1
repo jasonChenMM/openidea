@@ -2,8 +2,9 @@ param([Parameter(Mandatory)][string]$Destination,[Parameter(Mandatory)][string]$
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $cfg = Get-Content -LiteralPath "$root\src-tauri\tauri.local-release.conf.json" -Raw | ConvertFrom-Json
+$version = (Get-Content -LiteralPath "$root\src-tauri\tauri.conf.json" -Raw | ConvertFrom-Json).version
 $exe = Get-Item -LiteralPath "$root\target\release\openidea.exe"
-if ($exe.VersionInfo.ProductVersion -ne $cfg.version) { throw 'Build the local release with TAURI_CONFIG first' }
+if ($exe.VersionInfo.ProductVersion -ne $version) { throw 'Build the local release with TAURI_CONFIG first' }
 if ($cfg.plugins.updater.endpoints.Count -ne 0) { throw 'Upstream updates must be disabled' }
 $Analyzer = (Get-Item -LiteralPath $Analyzer).FullName
 if ((& $Analyzer --version) -ne 'java-analyzer 0.3.26') { throw 'Expected patched java-analyzer 0.3.26' }
@@ -43,7 +44,7 @@ Write-ReleaseText "$conf\settings.toml" @"
 locale = "zh"
 "@
 Write-ReleaseText "$Destination\VERSION.txt" @"
-OpenIDEA $($cfg.version) | Windows x64 | Release
+OpenIDEA $($version) | Windows x64 | Release
 Local build of https://github.com/l0ng-ai/openidea at $(git -C $root rev-parse HEAD) with local changes.
 Bundled java-analyzer 0.3.26 (835ee7fdb2169d3ea95afad408076dd14b999b17, Apache-2.0)
 https://github.com/l0ng-ai/java-analyzer
