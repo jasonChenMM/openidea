@@ -14,7 +14,19 @@ try {
     $revision = git rev-parse HEAD
     if ($LASTEXITCODE) { throw 'Git revision unavailable' }
     "OpenIDEA $version | Windows x64 | Release", "Git commit $revision" | Set-Content $info -Encoding ascii
-    "$((Get-FileHash $exe.FullName).Hash)  openidea.exe", "$((Get-FileHash $info).Hash)  VERSION.txt" | Set-Content $sums -Encoding ascii
+    # Tauri temporarily patches the EXE while makensis runs. Hash those exact bytes.
+    New-Item -ItemType File -Path $sums | Out-Null
+    $hashScript = Join-Path $dir.FullName 'hash.ps1'
+    @'
+$ErrorActionPreference = 'Stop'
+$app = (Get-FileHash "$PSScriptRoot/../../release/openidea.exe").Hash
+$info = (Get-FileHash "$PSScriptRoot/VERSION.txt").Hash
+"$app  openidea.exe", "$info  VERSION.txt" | Set-Content "$PSScriptRoot/SHA256SUMS" -Encoding ascii
+'@ | Set-Content $hashScript -Encoding ascii
+    $template = Join-Path $dir.FullName 'installer.nsi'
+    $hook = '!system ''pwsh.exe -NoProfile -File "{0}"'' = 0' -f $hashScript
+    $hook, (Get-Content src-tauri/windows/installer.nsi -Raw) | Set-Content $template -Encoding utf8NoBOM
+    $cfg.bundle.windows.nsis | Add-Member -NotePropertyName template -NotePropertyValue $template
     $resources = @{}
     foreach ($path in @($info, $sums, "$root/LICENSE", "$root/NOTICE", "$root/THIRD_PARTY_LICENSES.md")) {
         $resources[[IO.Path]::GetFullPath($path).Replace('\','/')] = Split-Path $path -Leaf
@@ -24,6 +36,7 @@ try {
     $cfg | ConvertTo-Json -Depth 12 | Set-Content $bundle -Encoding utf8NoBOM
     & .\node_modules\.bin\tauri.cmd bundle --config $bundle --bundles nsis
     if ($LASTEXITCODE) { throw 'NSIS bundle failed' }
+    if (!(Get-Item $sums).Length) { throw 'Missing NSIS checksums' }
 } finally {
     Pop-Location
 }
