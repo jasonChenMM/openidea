@@ -40,7 +40,7 @@ vi.mock("@/workbench/contributions", async (original) => ({
 }));
 
 import { branchMenu, commonBranchMenu } from "../branchMenu";
-import { branchUpdateSummary, checkoutAndUpdate, updateBranches } from "../branchOps";
+import { branchUpdateSummary, checkoutAndUpdate, checkoutBranch, updateBranches } from "../branchOps";
 import { getAction } from "@/platform/actions";
 import { useProject } from "@/platform/project";
 import type { Settings } from "@/bindings";
@@ -285,5 +285,80 @@ describe("Checkout and Update", () => {
     await checkoutAndUpdate(branch("topic"));
     expect(mocks.updateCurrent).not.toHaveBeenCalled();
     expect(mocks.update).not.toHaveBeenCalled();
+  });
+});
+
+describe("Git write order", () => {
+  it("shares four pending local checkouts and runs the update after them", async () => {
+    mocks.checkout.mockResolvedValue({ status: "ok", data: { kind: "done" } });
+    mocks.head.mockResolvedValue({ status: "ok", data: { head: "test", upstream: "origin/test" } });
+    await Promise.all([
+      ...Array.from({ length: 4 }, () => checkoutBranch(branch("test"))),
+      updateBranches([target("test")]),
+    ]);
+    expect(mocks.checkout).toHaveBeenCalledOnce();
+    expect(mocks.updateCurrent).toHaveBeenCalledOnce();
+    expect(mocks.checkout.mock.invocationCallOrder[0]).toBeLessThan(mocks.updateCurrent.mock.invocationCallOrder[0]!);
+  });
+
+  it("keeps distinct roots, intervening actions and later checkouts separate", async () => {
+    mocks.checkout.mockResolvedValue({ status: "ok", data: { kind: "done" } });
+    await Promise.all([
+      checkoutBranch(branch("test"), "/p"),
+      checkoutBranch(branch("test"), "/other"),
+      updateBranches([target("topic")]),
+      checkoutBranch(branch("test"), "/other"),
+    ]);
+    await checkoutBranch(branch("test"), "/other");
+    expect(mocks.checkout).toHaveBeenCalledTimes(4);
+  });
+  it("waits for checkout before deciding whether to pull the current branch", async () => {
+    const events: string[] = [];
+    let head = "main";
+    mocks.checkout.mockImplementation(async () => {
+      events.push("checkout");
+      await Promise.resolve();
+      head = "test";
+      return { status: "ok", data: { kind: "done" } };
+    });
+    mocks.head.mockImplementation(async () => {
+      events.push("head " + head);
+      return { status: "ok", data: { head, upstream: "origin/" + head } };
+    });
+    await Promise.all([checkoutBranch(branch("test")), updateBranches([target("test")])]);
+    expect(events).toEqual(["checkout", "head test"]);
+    expect(mocks.updateCurrent).toHaveBeenCalledOnce();
+    expect(mocks.update).not.toHaveBeenCalled();
+  });
+
+  it("keeps checkout-and-update together and serializes updates of different branches", async () => {
+    const events: string[] = [];
+    mocks.checkout.mockResolvedValue({ status: "ok", data: { kind: "done" } });
+    mocks.head.mockResolvedValue({ status: "ok", data: { head: "test", upstream: "origin/test" } });
+    mocks.updateCurrent.mockImplementation(async () => {
+      events.push("pull test");
+      await Promise.resolve();
+      events.push("done test");
+      return [];
+    });
+    mocks.update.mockImplementation(async (targets: Map<string, string[]>) => {
+      events.push(...[...targets.values()].flat());
+      return [];
+    });
+    await Promise.all([
+      checkoutAndUpdate(branch("test")),
+      updateBranches([target("master")]),
+      updateBranches([target("release")]),
+    ]);
+    expect(events).toEqual(["pull test", "done test", "master", "release"]);
+  });
+
+  it("skips pending work on failed checkout and accepts a fresh request", async () => {
+    mocks.checkout.mockResolvedValue({ status: "error", error: { kind: "failed", message: "blocked" } });
+    await Promise.all([checkoutBranch(branch("test")), updateBranches([target("test")])]);
+    expect(mocks.head).not.toHaveBeenCalled();
+    expect(mocks.update).not.toHaveBeenCalled();
+    await updateBranches([target("topic")]);
+    expect(mocks.update).toHaveBeenCalledOnce();
   });
 });

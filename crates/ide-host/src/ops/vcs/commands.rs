@@ -10,6 +10,30 @@ use ide_core::ipc_path::IpcPath;
 use ide_core::workflow_settings::EmptyCherryPickAction;
 use ide_core::{IdeResult, RequestId};
 use ide_vcs::*;
+
+// FIFO across windows. Keep the permit in the worker even if the IPC future is dropped.
+static GIT_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn spawn_git_write<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let queued = std::time::Instant::now();
+    let permit = GIT_WRITES.lock().await;
+    let queue_ms = queued.elapsed().as_millis();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let worker_ms = queued.elapsed().as_millis() - queue_ms;
+        if queue_ms + worker_ms >= 100 {
+            tracing::info!(queue_ms, worker_ms, "VCS write started");
+        }
+        work()
+    })
+    .await
+}
+
+async fn git_write<T: Send + 'static>(work: impl FnOnce() -> IdeResult<T> + Send + 'static) -> IdeResult<T> {
+    spawn_git_write(work).await.map_err(crate::ops::join_error)?
+}
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::BTreeMap;
@@ -1343,13 +1367,13 @@ pub async fn vcs_stashes(host: &Host, window: &str, repo: Option<PathBuf>) -> Id
 pub async fn vcs_stage(host: &Host, window: &str, paths: Vec<PathBuf>) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || per_backend(&project, &paths, None, |r, paths| r.stage(paths))).await
+    git_write(move || per_backend(&project, &paths, None, |r, paths| r.stage(paths))).await
 }
 
 #[command(trust = trusted)]
 pub async fn vcs_stage_without_content(host: &Host, window: &str, paths: Vec<PathBuf>) -> IdeResult<()> {
     let project = host.project(window)?;
-    blocking(move || per_repo(&project, &paths, None, Repo::stage_without_content)).await
+    git_write(move || per_repo(&project, &paths, None, Repo::stage_without_content)).await
 }
 
 #[command(trust = trusted)]
@@ -1358,7 +1382,7 @@ pub async fn vcs_ignore_blame_revision(host: &Host, window: &str, path: PathBuf,
     // names, else `.git-blame-ignore-revs`, which the local config then names).
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         let result = project.with_disk_sync(|| project.with_repo_of(&path, |r| r.ignore_blame_revision(&commit)));
         if result.is_ok() {
             project.sink.emit(ide_core::IdeEvent::VcsChanged { root: project.root.clone().into() });
@@ -1377,7 +1401,7 @@ pub async fn vcs_add_to_ignore(
 ) -> IdeResult<Vec<ide_core::IpcPath>> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         // The Changes view lists every repository of the window (the project's and the
         // attached ones'): a path inside the project folder, or in any of those repositories.
         // The folder check stays so a request right after opening, before the repositories
@@ -1405,7 +1429,7 @@ pub async fn vcs_add_to_ignore(
 pub async fn vcs_unstage(host: &Host, window: &str, paths: Vec<PathBuf>) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || per_backend(&project, &paths, None, |r, paths| r.unstage(paths))).await
+    git_write(move || per_backend(&project, &paths, None, |r, paths| r.unstage(paths))).await
 }
 
 #[command(trust = trusted)]
@@ -1417,7 +1441,7 @@ pub async fn vcs_stage_formatted_text(
     after: String,
 ) -> IdeResult<()> {
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         let encoding = project.vcs_encoding(&path, Some(":0"))?;
         project.with_repo_of(&path, |r| r.stage_formatted_text(&path, &before, &after, encoding))
     })
@@ -1449,7 +1473,7 @@ pub async fn vcs_save_staged_text(
         return Err(ide_core::IdeError::invalid("File is too large"));
     }
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         project.with_repo_of(&path, |repo| {
             repo.save_staged_text(&path, &version, &text, |bytes| project.staged_file_encoding(&path, bytes))
         })
@@ -1461,13 +1485,13 @@ pub async fn vcs_save_staged_text(
 pub async fn vcs_discard(host: &Host, window: &str, paths: Vec<PathBuf>) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || per_backend(&project, &paths, Some("Rollback"), |r, paths| r.discard(paths))).await
+    git_write(move || per_backend(&project, &paths, Some("Rollback"), |r, paths| r.discard(paths))).await
 }
 
 #[command(trust = trusted)]
 pub async fn vcs_restore_unstaged(host: &Host, window: &str, paths: Vec<PathBuf>) -> IdeResult<()> {
     let project = host.project(window)?;
-    blocking(move || per_repo(&project, &paths, Some("Rollback"), Repo::restore_unstaged)).await
+    git_write(move || per_repo(&project, &paths, Some("Rollback"), Repo::restore_unstaged)).await
 }
 
 #[command(trust = trusted)]
@@ -1480,7 +1504,7 @@ pub async fn vcs_rollback_submodules(
 ) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         per_repo(&project, &paths, Some("Rollback"), |repo, paths| {
             for path in paths {
                 repo.rollback_submodule(path, source, restore_checkout)?;
@@ -1502,7 +1526,7 @@ pub async fn vcs_commit(
     host.require_trust(window)?;
     // Commit hooks may run for a long time.
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         project.with_backend_recorded(repo.as_deref(), None, |r| {
             r.commit(&message, &options, &|path| project.vcs_encoding(path, None))
         })
@@ -1515,7 +1539,7 @@ pub async fn vcs_commit(
 pub async fn vcs_keep_amend_commit(host: &Host, window: &str, repo: PathBuf, commit: String) -> IdeResult<String> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || project.with_repo_recorded(Some(&repo), None, |r| r.keep_amend_commit(&commit))).await
+    git_write(move || project.with_repo_recorded(Some(&repo), None, |r| r.keep_amend_commit(&commit))).await
 }
 
 #[command(trust = trusted)]
@@ -1531,7 +1555,7 @@ pub async fn vcs_checkout(
     host.require_trust(window)?;
     let project = host.project(window)?;
     let options = options.unwrap_or_default();
-    blocking(move || {
+    git_write(move || {
         with_shelf_batch(&project, shelf_batch, || {
             // A non-Git working copy switches to another line of development (`svn switch`).
             if project.backend_at(repo.as_deref()).is_some() {
@@ -1660,7 +1684,7 @@ pub async fn vcs_create_branch(
     let project = host.project(window)?;
     let recorded = checkout.then_some("Git checkout");
     let options = checkout.then(|| options.unwrap_or_default());
-    blocking(move || {
+    git_write(move || {
         with_shelf_batch(&project, shelf_batch, || {
             project.with_repo_recorded(repo.as_deref(), recorded, |r| {
                 let create = || {
@@ -1691,7 +1715,7 @@ pub async fn vcs_undo_branch_creation(
     host.require_trust(window)?;
     let project = host.project(window)?;
     let recorded = previous_head.is_some().then_some("Git rollback");
-    blocking(move || {
+    git_write(move || {
         project.with_repo_recorded(repo.as_deref(), recorded, |r| {
             r.undo_branch_creation(&name, &created, previous_head.as_ref())
         })
@@ -1705,7 +1729,7 @@ pub async fn vcs_undo_branch_creation(
 pub async fn vcs_undo_commit(host: &Host, window: &str, repo: Option<PathBuf>, commit: String) -> IdeResult<String> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || project.with_repo_at(repo.as_deref(), |r| r.undo_commit(&commit))).await
+    git_write(move || project.with_repo_at(repo.as_deref(), |r| r.undo_commit(&commit))).await
 }
 
 /// Edit Commit Message: rewrites the commit and its descendants without touching the
@@ -1720,7 +1744,7 @@ pub async fn vcs_reword(
 ) -> IdeResult<ide_vcs::HeadChange> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || project.with_repo_at(repo.as_deref(), |r| r.reword(&commit, &message))).await
+    git_write(move || project.with_repo_at(repo.as_deref(), |r| r.reword(&commit, &message))).await
 }
 
 #[command(trust = trusted)]
@@ -1735,7 +1759,7 @@ pub async fn vcs_extract_commit_changes(
 ) -> IdeResult<RewrittenCommit> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         project.with_repo_at(repo.as_deref(), |r| r.extract_commit_changes(&commit, &expected_head, &paths, &message))
     })
     .await
@@ -1754,7 +1778,7 @@ pub async fn vcs_restore_head(
 ) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         let recorded = branch.is_some().then_some("Git rollback");
         project.with_repo_recorded(repo.as_deref(), recorded, |r| match checkout {
             Some(checkout) => {
@@ -1778,7 +1802,7 @@ pub async fn vcs_delete_branch(
 ) -> IdeResult<ide_vcs::DeletedBranch> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || project.with_repo_at(repo.as_deref(), |r| r.delete_branch_restorable(&branch))).await
+    git_write(move || project.with_repo_at(repo.as_deref(), |r| r.delete_branch_restorable(&branch))).await
 }
 
 /// Deletes a local tracking branch the user selected along with its remote branch.
@@ -1793,7 +1817,7 @@ pub async fn vcs_delete_tracking_branch(
 ) -> IdeResult<DeletedBranch> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         project.with_repo_at(repo.as_deref(), |r| r.delete_tracking_branch(&branch, &expected_tip, &expected_upstream))
     })
     .await
@@ -1810,7 +1834,7 @@ pub async fn vcs_delete_merged_branch(
 ) -> IdeResult<ide_vcs::DeletedBranch> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || project.with_repo_at(Some(&repo), |r| r.delete_merged_branch(&branch, &expected_tip))).await
+    git_write(move || project.with_repo_at(Some(&repo), |r| r.delete_merged_branch(&branch, &expected_tip))).await
 }
 
 /// Tag › Delete: the result is what "Restore" needs.
@@ -1818,7 +1842,7 @@ pub async fn vcs_delete_merged_branch(
 pub async fn vcs_delete_tag(host: &Host, window: &str, repo: Option<PathBuf>, name: String) -> IdeResult<DeletedTag> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || project.with_repo_at(repo.as_deref(), |r| r.delete_tag(&name))).await
+    git_write(move || project.with_repo_at(repo.as_deref(), |r| r.delete_tag(&name))).await
 }
 
 /// "Restore" of the tag-deleted notification.
@@ -1826,7 +1850,7 @@ pub async fn vcs_delete_tag(host: &Host, window: &str, repo: Option<PathBuf>, na
 pub async fn vcs_restore_tag(host: &Host, window: &str, repo: Option<PathBuf>, deleted: DeletedTag) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || project.with_repo_at(repo.as_deref(), |r| r.restore_tag(&deleted))).await
+    git_write(move || project.with_repo_at(repo.as_deref(), |r| r.restore_tag(&deleted))).await
 }
 
 /// "Restore" of the branch-deleted notification.
@@ -1839,7 +1863,7 @@ pub async fn vcs_restore_branch(
 ) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || project.with_repo_at(repo.as_deref(), |r| r.restore_branch(&deleted))).await
+    git_write(move || project.with_repo_at(repo.as_deref(), |r| r.restore_branch(&deleted))).await
 }
 
 #[command(trust = trusted)]
@@ -1853,7 +1877,7 @@ pub async fn vcs_rename_branch(
 ) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || project.with_repo_at(repo.as_deref(), |r| r.rename_branch(&from, &to, unset_upstream))).await
+    git_write(move || project.with_repo_at(repo.as_deref(), |r| r.rename_branch(&from, &to, unset_upstream))).await
 }
 
 #[command(trust = trusted)]
@@ -1867,7 +1891,7 @@ pub async fn vcs_merge(
 ) -> IdeResult<MergeOutcome> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         with_shelf_batch(&project, shelf_batch, || {
             project.with_repo_recorded(repo.as_deref(), Some("Git merge"), |r| {
                 r.merge_attempt(&[branch], &MergeOptions::default(), smart)
@@ -1899,7 +1923,7 @@ pub async fn vcs_rebase(
 ) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         with_shelf_batch(&project, shelf_batch, || {
             project.with_repo_recorded(repo.as_deref(), Some("Git rebase"), |r| r.rebase(&onto))
         })
@@ -1917,7 +1941,7 @@ pub async fn vcs_finish_shelf_batch(
 ) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         let mut errors = Vec::new();
         for repo in repositories {
             if let Err(error) = project
@@ -1950,7 +1974,7 @@ pub async fn vcs_stash_push(
     host.require_trust(window)?;
     let project = host.project(window)?;
     let paths = paths.unwrap_or_default();
-    blocking(move || {
+    git_write(move || {
         if paths.is_empty() {
             return project.with_repo_recorded(repo.as_deref(), Some("Git stash"), |r| {
                 r.stash_push(message.as_deref(), include_untracked, keep_index, &[])
@@ -1975,7 +1999,7 @@ pub async fn vcs_stash_apply(
 ) -> IdeResult<StashApplyResult> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         project.with_repo_recorded(repo.as_deref(), Some("Git unstash"), |r| {
             r.unstash_selected(&stash, pop, reinstate_index, branch.as_deref())
         })
@@ -1987,14 +2011,14 @@ pub async fn vcs_stash_apply(
 pub async fn vcs_stash_drop(host: &Host, window: &str, repo: Option<PathBuf>, stash: Stash) -> IdeResult<u32> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || project.with_repo_at(repo.as_deref(), |r| r.drop_selected_stash(&stash))).await
+    git_write(move || project.with_repo_at(repo.as_deref(), |r| r.drop_selected_stash(&stash))).await
 }
 
 #[command(trust = trusted)]
 pub async fn vcs_stash_clear(host: &Host, window: &str, repo: Option<PathBuf>) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || project.with_repo_at(repo.as_deref(), Repo::stash_clear)).await
+    git_write(move || project.with_repo_at(repo.as_deref(), Repo::stash_clear)).await
 }
 
 /// Chooses the destination of a local branch or the current HEAD.
@@ -2078,7 +2102,7 @@ pub async fn vcs_remote(
     let project = host.project(window)?;
     let tags_mode = project.settings.effective().vcs.git.fetch_tags_mode;
     let cancel = host.begin_project_request(window, request);
-    let result = tokio::task::spawn_blocking(move || {
+    let result = spawn_git_write(move || {
         let out = |line: String| {
             let _ = on_output.send(line);
         };
@@ -2240,7 +2264,7 @@ pub async fn vcs_update_branches(
     let project = host.project(window)?;
     let tags_mode = project.settings.effective().vcs.git.fetch_tags_mode;
     let cancel = host.begin_request(request);
-    let result = tokio::task::spawn_blocking(move || {
+    let result = spawn_git_write(move || {
         let out = |line: String| {
             let _ = on_output.send(line);
         };
@@ -2283,14 +2307,14 @@ pub async fn vcs_accept_conflict_side(
         ide_vcs::ConflictSide::Ours => "Accept yours",
         ide_vcs::ConflictSide::Theirs => "Accept theirs",
     };
-    blocking(move || per_backend(&project, &paths, Some(label), |b, paths| b.accept_conflict_side(paths, side))).await
+    git_write(move || per_backend(&project, &paths, Some(label), |b, paths| b.accept_conflict_side(paths, side))).await
 }
 
 #[command(trust = trusted)]
 pub async fn vcs_revert_resolved(host: &Host, window: &str, paths: Vec<PathBuf>) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || per_repo(&project, &paths, Some("Revert resolved conflicts"), Repo::revert_resolved_conflicts))
+    git_write(move || per_repo(&project, &paths, Some("Revert resolved conflicts"), Repo::revert_resolved_conflicts))
         .await
 }
 
@@ -2300,7 +2324,7 @@ pub async fn vcs_revert_resolved(host: &Host, window: &str, paths: Vec<PathBuf>)
 pub async fn vcs_mark_resolved(host: &Host, window: &str, paths: Vec<PathBuf>) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || per_backend(&project, &paths, Some("Mark resolved"), |b, paths| b.mark_resolved(paths))).await
+    git_write(move || per_backend(&project, &paths, Some("Mark resolved"), |b, paths| b.mark_resolved(paths))).await
 }
 
 /// The conflicts of `path` the merge editor does not show (property and tree conflicts of
@@ -2331,7 +2355,7 @@ pub async fn vcs_diff_hunks(old_text: String, new_text: String) -> Vec<LineHunk>
 pub async fn vcs_stage_hunks(host: &Host, window: &str, path: PathBuf, hunks: Vec<u32>) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         let encoding = project.vcs_encoding(&path, Some(":0"))?;
         // The index side is decoded with this conversion; read the working file the same way.
         let current =
@@ -2388,7 +2412,7 @@ pub async fn vcs_init(host: &Host, window: &str, dir: PathBuf) -> IdeResult<()> 
     host.ensure_git_enabled(window)?;
     let project = host.project(window).ok();
     let git = project.as_ref().and_then(|p| p.git_executable());
-    blocking(move || {
+    git_write(move || {
         ide_vcs::with_git_executable(git.as_deref(), || ide_vcs::init(&dir))?;
         if let Some(p) = project {
             p.refresh_repositories();
@@ -2502,7 +2526,7 @@ pub async fn vcs_lfs_status(host: &Host, window: &str, repo: PathBuf, request: R
 pub async fn vcs_edit_signing(host: &Host, window: &str, repo: PathBuf, edit: GitSigningEdit) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         project.with_repo_at(Some(&repo), |repo| repo.edit_signing(edit))?;
         project.sink.emit(ide_core::IdeEvent::VcsChanged { root: project.root.clone().into() });
         Ok(())
@@ -2594,7 +2618,7 @@ pub async fn vcs_set_user_identity(
 ) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || project.with_repo_at(repo.as_deref(), |r| r.set_user_identity(&name, &email, global))).await
+    git_write(move || project.with_repo_at(repo.as_deref(), |r| r.set_user_identity(&name, &email, global))).await
 }
 
 #[command(trust = always)]
@@ -2652,7 +2676,7 @@ pub async fn vcs_operation(
     let project = host.project(window)?;
     let empty_action = host.global_settings.effective().vcs.git.empty_cherry_pick;
     let cancel = host.begin_request(request);
-    let result = tokio::task::spawn_blocking(move || {
+    let result = spawn_git_write(move || {
         let out = |line: String| {
             let _ = on_output.send(line);
         };
@@ -2745,8 +2769,10 @@ pub async fn vcs_create_tag(
 ) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || project.with_repo_at(repo.as_deref(), |r| r.create_tag(&name, &commit, message.as_deref(), force)))
-        .await
+    git_write(move || {
+        project.with_repo_at(repo.as_deref(), |r| r.create_tag(&name, &commit, message.as_deref(), force))
+    })
+    .await
 }
 
 #[command(trust = always)]
@@ -2766,7 +2792,7 @@ pub async fn vcs_merge_with(
 ) -> IdeResult<MergeOutcome> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         project.with_repo_recorded(repo.as_deref(), Some("Git merge"), |r| r.merge_attempt(&branches, &options, false))
     })
     .await
@@ -2783,7 +2809,7 @@ pub async fn vcs_rebase_with(
 ) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         project
             .with_repo_recorded(repo.as_deref(), Some("Git rebase"), |r| r.rebase_with(upstream.as_deref(), &options))
     })
@@ -2807,7 +2833,7 @@ pub async fn vcs_rebase_with_editor(
     let cancel = host.begin_project_request(window, request);
     let editors = host.rebase_editors.clone();
     let window = window.to_owned();
-    let result = blocking(move || {
+    let result = git_write(move || {
         let index = std::cell::Cell::new(0);
         let edit = |edit| {
             let next = index.get() + 1;
@@ -2880,7 +2906,7 @@ pub async fn vcs_remotes(host: &Host, window: &str, repo: Option<PathBuf>) -> Id
 pub async fn vcs_edit_remote(host: &Host, window: &str, repo: Option<PathBuf>, edit: RemoteEdit) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         project.with_repo_at(repo.as_deref(), |r| r.edit_remote(&edit))?;
         // A linked worktree may share config from outside the project's watched tree.
         project.sink.emit(ide_core::IdeEvent::VcsChanged { root: project.root.clone().into() });
@@ -2924,14 +2950,14 @@ pub async fn vcs_set_worktree_locked(
 ) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || project.with_repo_recorded(repo.as_deref(), None, |r| r.set_worktree_locked(&path, locked))).await
+    git_write(move || project.with_repo_recorded(repo.as_deref(), None, |r| r.set_worktree_locked(&path, locked))).await
 }
 
 #[command(trust = trusted)]
 pub async fn vcs_prune_worktrees(host: &Host, window: &str, repo: Option<PathBuf>) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         let result = project.with_repo_recorded(repo.as_deref(), None, |r| r.prune_worktrees());
         project.refresh_repositories();
         result
@@ -2969,7 +2995,7 @@ pub async fn vcs_add_worktree(
     let project = host.project(window)?;
     let request = setup.as_ref().map(|setup| setup.request);
     let cancel = request.map(|id| host.begin_project_request(window, id));
-    let outcome = blocking(move || {
+    let outcome = git_write(move || {
         if let Some(setup) = &setup
             && (!setup.script.is_absolute() || !setup.script.is_file())
         {
@@ -3013,7 +3039,7 @@ pub async fn vcs_remove_worktree(
 ) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         let path = if path.is_absolute() {
             path
         } else {
@@ -3043,7 +3069,7 @@ pub async fn vcs_move_worktree(
     // Move Worktree…: moves the linked worktree at `path` to `to`.
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         check_worktree_away_from_project(&project.root, &path, "Cannot move a worktree containing the open project.")?;
         let result = project.with_repo_at(repo.as_deref(), |r| r.move_worktree(&path, &to));
         project.refresh_repositories();
@@ -3359,7 +3385,7 @@ pub async fn vcs_apply_patch(
 ) -> IdeResult<ApplyOutcome> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         project.with_repo_recorded(repo.as_deref(), None, |r| match paths {
             Some(paths) => r.apply_selected_patch(&patch, &paths),
             None => r.apply_patch(&patch),
@@ -3420,7 +3446,7 @@ pub async fn vcs_apply_project_patch(
 ) -> IdeResult<ProjectPatchOutcome> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         let plan = ProjectPatch::at_base(&project.repos(), &project.root, &base, &patch, paths.as_deref())?;
         apply_patch_groups(&project, plan.groups, |group| &group.root, |group, repo| group.apply(repo))
     })
@@ -3439,7 +3465,7 @@ pub async fn vcs_apply_mapped_patch(
 ) -> IdeResult<ProjectPatchOutcome> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         let plan = mapped_patch(&project, repo.as_deref(), base.as_deref(), &patch, paths.as_deref(), &mappings)?;
         plan.require_destinations()?;
         apply_patch_groups(&project, plan.groups, |group| &group.group.root, |group, repo| group.apply(repo))
@@ -3452,7 +3478,7 @@ pub async fn vcs_apply_mapped_patch(
 pub async fn vcs_shelve(host: &Host, window: &str, name: String, paths: Vec<PathBuf>) -> IdeResult<ShelvedChangeList> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         let shelf = shelf_dir(&project.root);
         if let Some(backend) = paths.iter().find_map(|path| project.backend_of(path)) {
             return shelve_working_copy(&project, backend.as_ref(), &shelf, &name, &paths);
@@ -3548,7 +3574,7 @@ pub async fn vcs_unshelve(
 ) -> IdeResult<ApplyOutcome> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         let shelf = shelf_dir(&project.root);
         let selections = ide_vcs::shelf::selections(&shelf, &id, path.as_deref())?;
         let working_copies: Vec<_> =
@@ -3584,13 +3610,13 @@ pub async fn vcs_unshelve(
 #[command(trust = trusted)]
 pub async fn vcs_shelf_delete(host: &Host, window: &str, id: String, path: Option<String>) -> IdeResult<()> {
     let project = host.project(window)?;
-    blocking(move || ide_vcs::shelf::delete_path(&shelf_dir(&project.root), &id, path.as_deref())).await
+    git_write(move || ide_vcs::shelf::delete_path(&shelf_dir(&project.root), &id, path.as_deref())).await
 }
 
 #[command(trust = trusted)]
 pub async fn vcs_shelf_rename(host: &Host, window: &str, id: String, name: String) -> IdeResult<()> {
     let project = host.project(window)?;
-    blocking(move || ide_vcs::shelf::rename(&shelf_dir(&project.root), &id, &name)).await
+    git_write(move || ide_vcs::shelf::rename(&shelf_dir(&project.root), &id, &name)).await
 }
 
 #[command(trust = always)]
@@ -3650,7 +3676,7 @@ pub async fn vcs_shelf_import(
     patch: String,
 ) -> IdeResult<()> {
     let project = host.project(window)?;
-    blocking(move || {
+    git_write(move || {
         if repo.is_none() && project.repos().is_empty() {
             return ide_vcs::shelf::import_patch(&shelf_dir(&project.root), &name, &patch, None);
         }

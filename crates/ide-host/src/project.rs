@@ -2442,14 +2442,35 @@ impl Project {
         run: impl FnOnce() -> IdeResult<T>,
     ) -> IdeResult<T> {
         let Some(name) = operation else { return self.with_disk_sync(run) };
-        self.history_label(&format!("Before {name}"));
-        if let Ok(changed) = changed() {
+        let before = format!("Before {name}");
+        let started = std::time::Instant::now();
+        self.history_label(&before);
+        let label_ms = started.elapsed().as_millis();
+        tracing::info!(operation = name, label_ms, "VCS status scan started");
+        let scan = std::time::Instant::now();
+        let changes = changed();
+        let status_ms = scan.elapsed().as_millis();
+        tracing::info!(operation = name, status_ms, "VCS status scan finished");
+        let snapshot = std::time::Instant::now();
+        let files = changes.as_ref().map_or(0, |rows| rows.len().min(HISTORY_BATCH_LIMIT));
+        if let Err(e) = &changes {
+            tracing::warn!(operation = name, "local history status failed: {e}");
+        }
+        if let Ok(changed) = changes {
             for file in changed.iter().take(HISTORY_BATCH_LIMIT) {
-                if let Err(e) = self.history.record_file(&file.path, &format!("Before {name}"), false) {
+                if let Err(e) = self.history.record_file(&file.path, &before, false) {
                     tracing::debug!("local history: {e}");
                 }
             }
         }
+        tracing::info!(
+            operation = name,
+            label_ms,
+            status_ms,
+            files,
+            snapshot_ms = snapshot.elapsed().as_millis(),
+            "VCS preparation"
+        );
         let result = self.with_disk_sync(run);
         self.history_label(&format!("After {name}"));
         result

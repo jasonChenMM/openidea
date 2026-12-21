@@ -1,4 +1,5 @@
 /** Branch context menu shared by the Branches popup and the Git Log Branches pane (IDEA's Git.Branch actions). */
+import { gitQueueActive } from "./gitQueue";
 import type { Branch } from "@/bindings";
 import { executeAction } from "@/platform/actions";
 import { showContextMenu, useContextMenuStore, type MenuItem } from "@/ui";
@@ -147,7 +148,7 @@ export function branchMenu(
   const extensionItems = gitBranchContextActions(b, repo ? [repo] : [], done);
   const newWorktree = worktreeMenuItem(b, run);
   // Update Selected acts on every selected local branch, each in its own repository.
-  const updating = !!useVcs.getState().remoteBusy;
+  const updating = !!useVcs.getState().remoteBusy && !gitQueueActive();
   const update: MenuItem =
     selected.filter((t) => t.branch && !t.branch.remote).length > 1
       ? {
@@ -350,7 +351,7 @@ export function commonBranchMenu(
   const update: MenuItem = {
     label: "Update",
     icon: "git-pull",
-    disabled: !b.upstream || !!useVcs.getState().remoteBusy,
+    disabled: !b.upstream || (!!useVcs.getState().remoteBusy && !gitQueueActive()),
     run: run(() => updateSelection(roots.map((repo) => ({ repo, branch: b })))),
   };
   const currentRoot = currentRepo();
@@ -383,7 +384,7 @@ export function commonBranchMenu(
       : [
           {
             label: "Checkout and Update",
-            disabled: !b.upstream || !!useVcs.getState().remoteBusy || checkedOutInWorktree,
+            disabled: !b.upstream || (!!useVcs.getState().remoteBusy && !gitQueueActive()) || checkedOutInWorktree,
             run: run(() => checkoutAndUpdate(b, roots)),
           },
         ]),
@@ -515,7 +516,7 @@ export function mergedBranchMenu(
                 label: "Update Selected",
                 icon: "git-pull" as const,
                 disabled:
-                  !!useVcs.getState().remoteBusy ||
+                  (!!useVcs.getState().remoteBusy && !gitQueueActive()) ||
                   !selected.some((target) => !target.branch?.remote && target.branch?.upstream),
                 run: run(() => updateSelection(selected)),
               },

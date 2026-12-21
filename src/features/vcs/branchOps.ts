@@ -1,4 +1,5 @@
 /** Branch operations (checkout, create, merge, rebase, update, delete) with recents and favorites. */
+import { queueGit } from "./gitQueue";
 import { createElement, Fragment, useCallback } from "react";
 import { create } from "zustand";
 import type {
@@ -308,12 +309,24 @@ async function reviewCheckout<T>(
 
 /** Checkout of a commit or tag (detached HEAD) with Smart Checkout. */
 export async function checkoutDetached(rev: string, label: string, repo = currentRepo()) {
-  await performCheckout(`${rev}^{commit}`, () => `Checked out ${label} (detached HEAD)`, repo);
+  await queueGit(async (failed) => {
+    if (!(await performCheckout(`${rev}^{commit}`, () => `Checked out ${label} (detached HEAD)`, repo))) failed();
+  }, label);
 }
 
 type NamedBranch = Pick<Branch, "name" | "remote">;
 
 export async function checkoutBranch(branch: NamedBranch, repo = currentRepo()) {
+  await queueGit(
+    async (failed) => {
+      if (!(await checkoutBranchNow(branch, repo))) failed();
+    },
+    branch.name,
+    branch.remote ? undefined : JSON.stringify([repo, branch.name]),
+  );
+}
+
+async function checkoutBranchNow(branch: NamedBranch, repo = currentRepo()) {
   const { name, remote } = branch;
   const state = useVcs.getState();
   const project = useProject.getState().project;
@@ -332,6 +345,7 @@ export async function checkoutBranch(branch: NamedBranch, repo = currentRepo()) 
     rememberBranch(previous, root);
     rememberBranch(target(), root);
   }
+  return ok;
 }
 
 async function remoteCheckoutTargets(name: string, roots: readonly (string | null)[]) {
@@ -1443,31 +1457,38 @@ export async function checkoutAndRebase({ branch, repos }: CheckoutRebaseTarget)
  */
 export async function checkoutAndUpdate(branch: NamedBranch, roots?: readonly string[]) {
   const project = useProject.getState().project;
-  if (roots) await checkoutInRepos(branch, roots);
-  else await checkoutBranch(branch);
-  if (useProject.getState().project !== project) return;
-  const repos: readonly (string | null)[] = roots ?? [currentRepo()];
-  const heads = await Promise.all(
-    repos.map(async (repo) => {
-      const head = await runOp(tx("Read repository HEAD"), () => call(commands.vcsBranchInfo(repo)), {
-        refresh: false,
-      });
-      return [repo, head] as const;
-    }),
-  );
-  if (useProject.getState().project !== project) return;
-  const targets = heads
-    .filter(([, info]) => info?.head === branch.name)
-    .map(([repo]) => ({ repo: repo ?? undefined, branch }));
-  if (targets.length) await updateBranches(targets);
+  const repoAtClick = currentRepo();
+  await queueGit(async (failed) => {
+    const ok = roots ? await checkoutInReposNow(branch, roots) : await checkoutBranchNow(branch, repoAtClick);
+    if (!ok) return failed();
+    if (useProject.getState().project !== project) return;
+    const repos: readonly (string | null)[] = roots ?? [repoAtClick];
+    const heads = await Promise.all(
+      repos.map(async (repo) => {
+        const head = await runOp(tx("Read repository HEAD"), () => call(commands.vcsBranchInfo(repo)), {
+          refresh: false,
+        });
+        return [repo, head] as const;
+      }),
+    );
+    if (useProject.getState().project !== project) return;
+    const targets = heads
+      .filter(([, info]) => info?.head === branch.name)
+      .map(([repo]) => ({ repo: repo ?? undefined, branch }));
+    if (targets.length) await updateBranchesNow(targets);
+  }, branch.name);
 }
 
 export type BranchUpdateTarget = { repo?: string; branch?: Pick<Branch, "name" | "remote"> };
 
 /** Update the named branches. Checked-out branches follow the configured update method. */
 export async function updateBranches(targets: readonly BranchUpdateTarget[]) {
-  const project = useProject.getState().project;
   const fallback = currentRepoRoot();
+  await queueGit(() => updateBranchesNow(targets, fallback));
+}
+
+async function updateBranchesNow(targets: readonly BranchUpdateTarget[], fallback = currentRepoRoot()) {
+  const project = useProject.getState().project;
   const byRepo = new Map<string | null, Set<string>>();
   for (const { branch, repo = fallback } of targets) {
     if (!branch || branch.remote) continue;
@@ -1696,9 +1717,15 @@ async function resetBack(root: string, before: BranchInfo) {
  * not already on it (with diverged branches, only the others move).
  */
 export async function checkoutInRepos(branch: NamedBranch, roots: readonly string[]) {
+  await queueGit(async (failed) => {
+    if (!(await checkoutInReposNow(branch, roots))) failed();
+  }, branch.name);
+}
+
+async function checkoutInReposNow(branch: NamedBranch, roots: readonly string[]) {
   const { name, remote } = branch;
   const elsewhere = remote ? roots : reposNotOn(name, roots);
-  if (!elsewhere.length) return;
+  if (!elsewhere.length) return true;
   const project = useProject.getState().project;
   const previous = new Map(elsewhere.map((root) => [root, repoHead(root)]));
   let label = name;
@@ -1710,7 +1737,7 @@ export async function checkoutInRepos(branch: NamedBranch, roots: readonly strin
   }
   const ref = branchRef(name, remote);
   const choose = localChangesChoices("checkout", ref, elsewhere);
-  await eachRepo(
+  const count = await eachRepo(
     elsewhere,
     async (root, id) =>
       useProject.getState().project === project &&
@@ -1729,6 +1756,7 @@ export async function checkoutInRepos(branch: NamedBranch, roots: readonly strin
     rememberBranch(previous.get(root), root);
     rememberBranch(repoHead(root), root);
   }
+  return count === elsewhere.length;
 }
 
 /** New Branch in every repository of `roots` (from HEAD or `from`), checked out by default. */

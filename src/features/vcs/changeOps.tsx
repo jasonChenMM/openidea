@@ -1,4 +1,5 @@
 /** Local change operations: commit, rollback, add, stash. */
+import { queueGit } from "./gitQueue";
 import { Fragment, useEffect, useId, useState } from "react";
 import type { CommitApplyKind, CommitSelection, FileStatus, Stash } from "@/bindings";
 import { attachDocument } from "@/editor/api";
@@ -148,7 +149,7 @@ export function commitChanges(
   onEmpty?: () => void,
   { requireSyncChecks = false } = {},
 ): Promise<CommittedRepository[] | undefined> {
-  return runCommitOperation("commit", onEmpty, requireSyncChecks);
+  return queueGit(() => runCommitOperation("commit", onEmpty, requireSyncChecks));
 }
 
 export async function checkCommitChanges(): Promise<void> {

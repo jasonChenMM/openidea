@@ -1,4 +1,5 @@
 /** Update Project and Push dialogs. */
+import { queueGit } from "./gitQueue";
 import { useEffect, useMemo, useState } from "react";
 import type {
   Branch,
@@ -89,6 +90,10 @@ export function showUpdateDialog(target: UpdateTarget = {}) {
 }
 
 async function updateProject(rebase: boolean, repos: Array<string | null>) {
+  await queueGit(() => updateProjectNow(rebase, repos));
+}
+
+async function updateProjectNow(rebase: boolean, repos: Array<string | null>) {
   const project = useProject.getState().project;
   await saveAll();
   if (project !== useProject.getState().project) return;

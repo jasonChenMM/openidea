@@ -7036,6 +7036,8 @@
   "Reset {head} to {rev} ({mode})": "已将 {head} 重置到 {rev}（{mode}）",
   "Resetting": "正在重置",
   "Fetching": "正在获取",
+  "Waiting for the previous Git operation": "等待上一项 Git 操作完成",
+  "Queued Git operation skipped after a failure": "前序操作失败，已跳过排队中的 Git 操作",
   "Updating project": "正在更新项目",
   "Updating files": "正在更新文件",
   "Pulling": "正在拉取",

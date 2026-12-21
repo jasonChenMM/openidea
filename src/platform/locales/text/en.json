@@ -306,6 +306,8 @@
   "Submodule": "Submodule",
   "Submodule checkout unavailable": "Submodule checkout unavailable",
   "This worktree has its own checkout, separate from the submodule in the parent repository.": "This worktree has its own checkout, separate from the submodule in the parent repository.",
+  "Waiting for the previous Git operation": "Waiting for the previous Git operation",
+  "Queued Git operation skipped after a failure": "Queued Git operation skipped after a failure",
   "Updating project": "Updating project",
   "Base directory": "Base directory",
   "Browse for base directory": "Browse for base directory",

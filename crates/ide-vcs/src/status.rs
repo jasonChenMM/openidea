@@ -17,6 +17,7 @@ struct Entry {
 }
 
 pub(crate) fn status(r: &Repo) -> IdeResult<Vec<FileStatus>> {
+    let started = std::time::Instant::now();
     r.check_valid()?;
     let ignored = r.ignored.read().unwrap_or_else(|p| p.into_inner()).clone();
     // gitoxide stops at the first IO error (a directory it may not read), where git warns
@@ -32,7 +33,21 @@ pub(crate) fn status(r: &Repo) -> IdeResult<Vec<FileStatus>> {
             cli_status(r, &ignored)
         })?
     };
-    Ok(drop_line_ending_only(r, collect(r, &ignored, map, conflicts)))
+    let scan_ms = started.elapsed().as_millis();
+    let rows = collect(r, &ignored, map, conflicts);
+    let collect_ms = started.elapsed().as_millis() - scan_ms;
+    let rows = drop_line_ending_only(r, rows);
+    let elapsed_ms = started.elapsed().as_millis();
+    if elapsed_ms >= 1000 {
+        tracing::info!(
+            scan_ms,
+            collect_ms,
+            filter_ms = elapsed_ms - scan_ms - collect_ms,
+            files = rows.len(),
+            "slow Git status"
+        );
+    }
+    Ok(rows)
 }
 
 /// Drops working-tree entries whose only difference from the index is the line endings: their
