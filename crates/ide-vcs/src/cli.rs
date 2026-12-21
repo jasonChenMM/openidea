@@ -483,6 +483,51 @@ fn retryable_index_conflict(args: &[&str], out: &Output) -> bool {
     false
 }
 
+// Trace2 reports nested regions. Keep only the top-level Git process and
+// aggregate known stages, never arguments, filenames or raw trace lines.
+#[derive(Default, Debug)]
+struct SwitchTiming {
+    preload_ms: u64,
+    refresh_ms: u64,
+    unpack_ms: u64,
+    index_write_ms: u64,
+}
+
+impl SwitchTiming {
+    fn parse(trace: &str) -> Self {
+        let mut timing = Self::default();
+        for line in trace.lines() {
+            let mut fields = line.split('|').map(str::trim);
+            if fields.nth(1) != Some("d0") || fields.nth(1) != Some("region_leave") {
+                continue;
+            }
+            let Some(seconds) = fields.nth(2).and_then(|s| s.parse::<f64>().ok()) else { continue };
+            let ms = (seconds * 1000.).round() as u64;
+            match fields.nth(1).and_then(|s| s.split_whitespace().next()) {
+                Some("label:preload") => timing.preload_ms += ms,
+                Some("label:refresh") => timing.refresh_ms += ms,
+                Some("label:unpack_trees") => timing.unpack_ms += ms,
+                Some("label:do_write_index") => timing.index_write_ms += ms,
+                _ => {}
+            }
+        }
+        timing
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn switch_timing_ignores_children_and_nested_regions() {
+    let t = SwitchTiming::parse(
+        "t | d0 | main | region_leave | r1 | 10 | 0.010 | index | label:do_write_index file
+t | d0 | main | region_leave | r1 | 10 | 4.2 | unpack | label:unpack_trees
+t | d1 | main | region_leave | r1 | 10 | 7 | unpack | label:unpack_trees
+t | d0 | main | region_leave | r1 | 10 | 2 | unpack | ..label:unpack_trees",
+    );
+    assert_eq!(t.unpack_ms, 4200);
+    assert_eq!(t.index_write_ms, 10);
+}
+
 fn run_raw_env_once(
     root: &Path,
     args: &[&str],
@@ -500,6 +545,13 @@ fn run_raw_env_once(
     tracing::debug!(?args, "git");
     let refresh = IndexRefresh::before(root, args, env);
     let mut session = CommandSession::start(&mut cmd);
+    let switching = args.first() == Some(&"switch");
+    let trace =
+        if switching && std::env::var_os("GIT_TRACE2_PERF").is_none() { tempfile::tempdir().ok() } else { None };
+    if let Some(dir) = &trace {
+        cmd.env("GIT_TRACE2_PERF", dir.path().join("switch.trace"));
+    }
+    let started = std::time::Instant::now();
     let mut child = cmd.spawn().map_err(spawn_error)?;
     let writer = match (stdin, child.stdin.take()) {
         (Some(data), Some(mut pipe)) => {
@@ -512,6 +564,18 @@ fn run_raw_env_once(
         _ => None,
     };
     let out = child.wait_with_output()?;
+    if switching {
+        let elapsed_ms = started.elapsed().as_millis();
+        let stages = trace.as_ref().and_then(|dir| {
+            let file = dir.path().join("switch.trace");
+            if file.metadata().ok()?.len() > 1024 * 1024 {
+                return None;
+            }
+            let bytes = std::fs::read(file).ok()?;
+            Some(SwitchTiming::parse(&String::from_utf8_lossy(&bytes)))
+        });
+        tracing::info!(elapsed_ms, success = out.status.success(), ?stages, "git switch");
+    }
     if let Some(w) = writer {
         let _ = w.join();
     }

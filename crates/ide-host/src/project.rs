@@ -2830,6 +2830,7 @@ fn ignored_changes(batch: &ide_vfs::FsBatch) -> (Vec<PathBuf>, Vec<PathBuf>) {
 }
 
 fn record_external_changes(history: &LocalHistory, changed: &[PathBuf], removed: &[PathBuf]) {
+    let started = std::time::Instant::now();
     for path in changed.iter().take(HISTORY_BATCH_LIMIT) {
         if let Err(e) = history.record_external(path) {
             tracing::debug!("local history: {e}");
@@ -2839,6 +2840,14 @@ fn record_external_changes(history: &LocalHistory, changed: &[PathBuf], removed:
         && let Err(e) = history.note_removed(removed)
     {
         tracing::debug!("local history: {e}");
+    }
+    if started.elapsed().as_millis() >= 500 {
+        tracing::info!(
+            changed = changed.len().min(HISTORY_BATCH_LIMIT),
+            removed = removed.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "slow local history batch"
+        );
     }
 }
 

@@ -1557,12 +1557,60 @@ pub async fn vcs_checkout(
                     b.switch_to(&branch).map(|()| CheckoutOutcome::Done)
                 });
             }
-            project.with_repo_recorded(repo.as_deref(), Some("Git checkout"), |r| {
-                r.checkout_with(&branch, create, &options)
-            })
+            let started = std::time::Instant::now();
+            let result = project.with_repo_recorded(repo.as_deref(), Some("Git checkout"), |r| {
+                checkout_batch(&project, r, started, || r.checkout_with(&branch, create, &options))
+            });
+            tracing::info!(total_ms = started.elapsed().as_millis(), "checkout finished");
+            result
         })
     })
     .await
+}
+
+fn checkout_batch<T>(
+    project: &Project,
+    r: &Repo,
+    started: std::time::Instant,
+    run: impl FnOnce() -> IdeResult<T>,
+) -> IdeResult<T> {
+    project.watcher.during_worktree_change(|| {
+        let before = r.head().ok().and_then(|(_, id)| id);
+        let prepared_ms = started.elapsed().as_millis();
+        let git = std::time::Instant::now();
+        let result = run();
+        let checkout_ms = git.elapsed().as_millis();
+        let refresh = std::time::Instant::now();
+        // A failed restore can still have moved HEAD. An unavailable
+        // diff never changes the Git result or drops watcher events.
+        let mut paths = 0;
+        if let Some(from) = before
+            && let Ok((_, Some(to))) = r.head()
+            && from != to
+        {
+            match r.diff_revisions(&from, &to) {
+                Ok(files) => {
+                    paths = files.len();
+                    let mut delta = ide_vfs::FsBatch::default();
+                    for file in files {
+                        if let Some(old) = file.old_path {
+                            delta.removed.push(r.root().join(old));
+                        }
+                        let path = r.root().join(file.path);
+                        match file.kind {
+                            ChangeKind::Added | ChangeKind::Renamed => delta.created.push(path),
+                            ChangeKind::Deleted => delta.removed.push(path),
+                            _ => delta.modified.push(path),
+                        }
+                    }
+                    project.watcher.reconcile_worktree(delta);
+                }
+                Err(err) => tracing::warn!("checkout delta unavailable: {err}"),
+            }
+        }
+        tracing::info!(prepared_ms, checkout_ms, delta_ms = refresh.elapsed().as_millis(), paths, "checkout stages");
+        result
+    })
 }
 
 #[command(trust = trusted)]
@@ -1615,13 +1663,16 @@ pub async fn vcs_create_branch(
     blocking(move || {
         with_shelf_batch(&project, shelf_batch, || {
             project.with_repo_recorded(repo.as_deref(), recorded, |r| {
-                r.create_branch_with(
-                    &name,
-                    start.as_deref(),
-                    options.as_ref(),
-                    overwrite.unwrap_or(false),
-                    expected_tip.as_deref(),
-                )
+                let create = || {
+                    r.create_branch_with(
+                        &name,
+                        start.as_deref(),
+                        options.as_ref(),
+                        overwrite.unwrap_or(false),
+                        expected_tip.as_deref(),
+                    )
+                };
+                if checkout { checkout_batch(&project, r, std::time::Instant::now(), create) } else { create() }
             })
         })
     })
@@ -1708,7 +1759,9 @@ pub async fn vcs_restore_head(
         project.with_repo_recorded(repo.as_deref(), recorded, |r| match checkout {
             Some(checkout) => {
                 let branch = branch.ok_or_else(|| ide_core::IdeError::invalid("The rebased branch is required"))?;
-                r.restore_rebase_checkout(&before, &after, &branch, &checkout)
+                checkout_batch(&project, r, std::time::Instant::now(), || {
+                    r.restore_rebase_checkout(&before, &after, &branch, &checkout)
+                })
             }
             None => r.restore_head_on_branch(&before, &after, branch.as_deref()),
         })
@@ -2654,9 +2707,10 @@ pub async fn vcs_operation(
                         r.interactive_rebase(base.as_deref(), &entries, &cancel, &out)
                     }
                     GitOperation::CheckoutRebase { plan, .. } => {
-                        return r
-                            .checkout_rebase(&plan, &cancel, &out)
-                            .map(|rebased| Some(GitOperationResult::Rebased { rebased }));
+                        return checkout_batch(&project, r, std::time::Instant::now(), || {
+                            r.checkout_rebase(&plan, &cancel, &out)
+                        })
+                        .map(|rebased| Some(GitOperationResult::Rebased { rebased }));
                     }
                     GitOperation::RebaseBranch { plan, .. } => {
                         return r

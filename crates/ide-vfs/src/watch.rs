@@ -77,7 +77,67 @@ struct Inner {
     thread: Option<JoinHandle<()>>,
 }
 
+/// A checkout may exit through a conflict, cancellation, error or panic.
+/// Always release the queue, including when no path was reported.
+struct WorktreeWrite<'a>(&'a DirState);
+
+impl Drop for WorktreeWrite<'_> {
+    fn drop(&mut self) {
+        let mut q = self.0.queue.lock();
+        q.worktree_writers -= 1;
+        if q.worktree_writers == 0 {
+            // Give late OS notifications one normal quiet period. MAX_DELAY
+            // must not expire while the checkout is still rewriting files.
+            if !q.is_empty() {
+                let now = Instant::now();
+                q.first = Some(now);
+                q.last = Some(now);
+            }
+            self.0.wake.notify_one();
+        }
+    }
+}
+
 impl Watcher {
+    /// Coalesce filesystem notifications across a worktree mutation. No lock
+    /// is held while Git runs, and concurrent operations share the same gate.
+    pub fn during_worktree_change<T>(&self, run: impl FnOnce() -> T) -> T {
+        let state = &self.inner.state;
+        state.queue.lock().worktree_writers += 1;
+        let _guard = WorktreeWrite(state);
+        run()
+    }
+
+    /// Supplement OS notifications with the before/after revision delta.
+    /// Resolve each path against disk at delivery (also covers local changes).
+    pub fn reconcile_worktree(&self, files: FsBatch) {
+        let mut delta = QueuedChanges::default();
+        let paths = files
+            .created
+            .into_iter()
+            .map(|p| (p, Change::Created))
+            .chain(files.modified.into_iter().map(|p| (p, Change::Modified)))
+            .chain(files.removed.into_iter().map(|p| (p, Change::Removed)));
+        for (path, kind) in paths {
+            if let Ok(rel) = path.strip_prefix(&self.root)
+                && !rel.as_os_str().is_empty()
+                && rel.components().all(|p| matches!(p, Component::Normal(_)))
+            {
+                delta.push(path, PathChange::Change(kind));
+            }
+        }
+        if !delta.paths.is_empty() {
+            let state = &self.inner.state;
+            let mut queue = state.queue.lock();
+            // Preserve create/delete classifications already known to the OS.
+            delta.paths.retain(|path, _| !queue.changes.contains_key(path));
+            if !delta.paths.is_empty() {
+                queue.add(delta, Instant::now());
+                state.wake.notify_one();
+            }
+        }
+    }
+
     pub fn start(root: &Path, excludes: Vec<String>, sink: SharedSink, on_change: OnChange) -> IdeResult<Self> {
         Self::start_with(root, excludes, sink, on_change, WatchMode::default())
     }
@@ -462,6 +522,7 @@ fn watcher_error(what: &str, error: notify::Error) -> IdeError {
 /// by the number of paths and real transitions touched in the window, not by raw events.
 #[derive(Default)]
 struct PendingEvents {
+    worktree_writers: usize,
     changes: BTreeMap<PathBuf, Vec<PathChange>>,
     rescan: bool,
     first: Option<Instant>,
@@ -575,7 +636,7 @@ impl DirState {
         loop {
             let events = {
                 let mut q = self.queue.lock();
-                while q.is_empty() && !self.stopped() {
+                while (q.is_empty() || q.worktree_writers > 0) && !self.stopped() {
                     self.wake.wait(&mut q);
                 }
                 if self.stopped() {
@@ -583,6 +644,10 @@ impl DirState {
                 }
 
                 loop {
+                    if q.worktree_writers > 0 && !self.stopped() {
+                        self.wake.wait(&mut q);
+                        continue;
+                    }
                     let deadline = q.deadline().expect("nonempty event queue");
                     let now = Instant::now();
                     if self.stopped() {
@@ -2599,6 +2664,45 @@ mod tests {
         let emit: Emit = Arc::new(move |b: &FsBatch| batches.lock().push(b.clone()));
         let inner = Watcher::start_polling(root, filter, emit, WatchMode::default()).unwrap();
         Watcher { root: root.to_path_buf(), inner, excludes, rules, polling: Some("cannot start file watcher".into()) }
+    }
+
+    #[test]
+    fn checkout_holds_batches_past_max_delay_and_releases_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let batches: Arc<Mutex<Vec<FsBatch>>> = Arc::default();
+        let w = polling_watcher(&root, vec![], batches.clone());
+        let pom = root.join("pom.xml");
+        let old = root.join("old.java");
+        std::fs::write(&pom, "new").unwrap();
+        let result = w.during_worktree_change(|| {
+            w.inner.state.enqueue(Event::new(EventKind::Create(CreateKind::File)).add_path(pom.clone()));
+            w.during_worktree_change(|| {
+                let added = root.join("added.java");
+                std::fs::write(&added, "class Added {}").unwrap();
+                w.reconcile_worktree(FsBatch {
+                    created: vec![added],
+                    modified: vec![pom.clone(), root.join("../outside")],
+                    removed: vec![old.clone()],
+                    ..Default::default()
+                });
+            });
+            std::thread::sleep(MAX_DELAY + DEBOUNCE);
+            assert!(batches.lock().is_empty());
+            Err::<(), _>("conflict")
+        });
+        assert!(result.is_err());
+        for _ in 0..100 {
+            if !batches.lock().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let batches = batches.lock();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].created, vec![root.join("added.java"), pom]);
+        assert_eq!(batches[0].removed, vec![old]);
+        assert!(batches[0].modified.is_empty());
     }
 
     #[test]

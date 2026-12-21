@@ -1027,7 +1027,11 @@ mod tests {
         let out = Command::new("git").current_dir(&root).args(["rev-parse", "HEAD^{tree}"]).output().unwrap();
         let tree = String::from_utf8(out.stdout).unwrap().trim().to_owned();
         git(&root, &["config", "extensions.partialClone", "origin"]);
-        git(&root, &["config", "remote.origin.url", &spelled(&root)]);
+        // Never fetch a missing object from the same partial clone. Older
+        // Git clients can recursively spawn fetch and upload-pack processes.
+        let origin = tempfile::tempdir().unwrap();
+        git(origin.path(), &["init", "--bare"]);
+        git(&root, &["config", "remote.origin.url", &spelled(origin.path())]);
         git(&root, &["config", "remote.origin.promisor", "true"]);
         git(&root, &["config", "remote.origin.partialclonefilter", "blob:none"]);
         git(

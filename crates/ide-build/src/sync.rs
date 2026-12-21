@@ -70,6 +70,9 @@ struct MavenCache {
     /// Hash of the `.mvn` option files of the sync; `None` in caches from before they were hashed.
     #[serde(default)]
     option_hash: Option<String>,
+    /// Explicit -P selections; older snapshots did not record them.
+    #[serde(default)]
+    profiles: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -387,9 +390,13 @@ fn now_ms() -> f64 {
 // A large reactor's dependency tree can be many MiB. Reuse one parsed
 // model briefly across watcher bursts, validating the bytes on every hit.
 fn recent_maven(cache_dir: &Path) -> Option<Arc<MavenCache>> {
+    read_maven_model(&cache_dir.join(MAVEN_CACHE))
+}
+
+fn read_maven_model(path: &Path) -> Option<Arc<MavenCache>> {
     type Recent = (blake3::Hash, std::time::Instant, Arc<MavenCache>);
     static LAST: Mutex<Option<Recent>> = Mutex::new(None);
-    let bytes = std::fs::read(cache_dir.join(MAVEN_CACHE)).ok()?;
+    let bytes = std::fs::read(path).ok()?;
     let digest = blake3::hash(&bytes);
     if let Ok(last) = LAST.lock()
         && let Some((key, written, cached)) = last.as_ref()
@@ -430,23 +437,107 @@ fn recent_maven(cache_dir: &Path) -> Option<Arc<MavenCache>> {
     Some(parsed)
 }
 
+// Key snapshots by effective inputs rather than branch names: two branches
+// with identical builds can share a model, and an edited POM must miss.
+const MODEL_HISTORY: &str = "maven-models";
+const MODEL_LIMIT: u64 = 16 * 1024 * 1024;
+
+fn model_key(hash: &str, options: &str, jdks: &BTreeSet<String>, profiles: &[String]) -> String {
+    let inputs = serde_json::to_vec(&(MAVEN_CACHE_VERSION, hash, options, jdks, profiles)).expect("string tuple");
+    format!("{}.json", blake3::hash(&inputs).to_hex())
+}
+
+fn archive_maven(dir: &Path, previous: &MavenCache) -> std::io::Result<()> {
+    let (Some(options), Some(jdks)) = (&previous.option_hash, &previous.jdk_activations) else { return Ok(()) };
+    if previous.version != MAVEN_CACHE_VERSION || !previous.verbose || previous.error.is_some() {
+        return Ok(());
+    }
+    let Some(profiles) = &previous.profiles else { return Ok(()) };
+    let source = dir.join(MAVEN_CACHE);
+    if source.metadata()?.len() > MODEL_LIMIT {
+        return Ok(());
+    }
+    let history = dir.join(MODEL_HISTORY);
+    std::fs::create_dir_all(&history)?;
+    let target = history.join(model_key(&previous.hash, options, jdks, profiles));
+    // write_cache replaces the primary by rename. Keep the old inode without
+    // copying a large tree on the same volume. Unsupported filesystems skip it.
+    if target.exists() {
+        std::fs::remove_file(&target)?;
+    }
+    std::fs::hard_link(source, &target)?;
+    let mut entries = std::fs::read_dir(history)?
+        .flatten()
+        .filter_map(|f| {
+            let path = f.path();
+            let stem = path.file_stem()?.to_str()?;
+            if path.extension()? != "json" || stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            Some((f.metadata().ok()?.modified().ok()?, path))
+        })
+        .collect::<Vec<_>>();
+    entries.sort_unstable();
+    for (_, path) in entries.into_iter().rev().skip(3) {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn store_maven(dir: &Path, cache: &MavenCache) -> IdeResult<()> {
+    if let Some(prev) = recent_maven(dir)
+        && (prev.hash != cache.hash
+            || prev.profiles != cache.profiles
+            || prev.option_hash != cache.option_hash
+            || prev.jdk_activations != cache.jdk_activations)
+        && let Err(error) = archive_maven(dir, &prev)
+    {
+        tracing::debug!(%error, "skipping Maven model history");
+    }
+    write_cache(dir, MAVEN_CACHE, cache)
+}
+
 /// Merges the cached effective build into `model`.
 pub fn apply_maven_cache(root: &Path, cache_dir: &Path, model: &mut MavenModel) {
     let Some(cache) = recent_maven(cache_dir) else { return };
     if cache.version != MAVEN_CACHE_VERSION {
         return; // built by an older IDE: what it holds no longer matches the model
     }
+    let hash = hash_files(&maven::build_files(root, model));
+    let option_hash = hash_files(&model.option_files);
+    let profiles = maven_profiles(cache_dir);
+    let matches = |m: &MavenCache| {
+        m.hash == hash
+            && m.profiles.as_ref() == Some(&profiles)
+            && m.option_hash.as_ref() == Some(&option_hash)
+            && m.jdk_activations.as_ref() == Some(&model.jdk_activations)
+    };
+    let cache = if !matches(&cache) {
+        let key = model_key(&hash, &option_hash, &model.jdk_activations, &profiles);
+        let path = cache_dir.join(MODEL_HISTORY).join(key);
+        let hit = path
+            .metadata()
+            .ok()
+            .filter(|m| m.len() <= MODEL_LIMIT)
+            .and_then(|_| read_maven_model(&path))
+            .filter(|m| m.version == MAVEN_CACHE_VERSION && m.verbose && m.error.is_none() && matches(m));
+        if hit.is_some() {
+            tracing::info!("reused Maven model after worktree change");
+        }
+        hit.unwrap_or(cache)
+    } else {
+        cache
+    };
     model.synced_at = Some(cache.at_ms);
     model.sync_error = cache.error.clone();
-    // Keep an older cache usable, but include it in the next workspace reload until options are hashed.
     model.untracked_inputs |= cache.option_hash.is_none();
-    // Another JDK can switch profiles of the same build files.
-    let poms = cache.hash != hash_files(&maven::build_files(root, model));
+    let poms = cache.hash != hash;
     let jdk = cache.jdk_activations.as_ref().is_some_and(|jdks| jdks != &model.jdk_activations);
-    let options = cache.option_hash.as_ref().is_some_and(|hash| *hash != hash_files(&model.option_files));
-    let changed = poms || jdk || options;
+    let options = cache.option_hash.as_ref().is_some_and(|value| *value != option_hash);
+    let profile_change = cache.profiles.as_ref().is_some_and(|p| *p != profiles);
+    let changed = poms || jdk || options || profile_change;
     if changed {
-        tracing::info!(poms, jdk, options, "Maven model inputs changed");
+        tracing::info!(poms, jdk, options, profile_change, "Maven model inputs changed");
     }
     model.stale = !cache.verbose || changed;
     // A cache older than the current build files: its effective-POM plugins and
@@ -657,6 +748,7 @@ pub fn sync_maven_skipping(
         verbose: true,
         jdk_activations: Some(model.jdk_activations.clone()),
         option_hash: Some(hash_files(&model.option_files)),
+        profiles: Some(options.profiles.clone()),
         ..MavenCache::default()
     };
     // Where the build resolves its jars, and therefore where the plugin goals are read from.
@@ -727,7 +819,7 @@ pub fn sync_maven_skipping(
     }
     cache.at_ms = now_ms();
     cache.error = (!errors.is_empty()).then(|| errors.join("\n"));
-    write_cache(cache_dir, MAVEN_CACHE, &cache)
+    store_maven(cache_dir, &cache)
 }
 
 /// Runs `gradle tasks --all` and caches the task list.
@@ -1363,6 +1455,53 @@ printf '@openidea-model\t%s\n' '{app}'
     }
 
     #[test]
+    fn returning_to_a_build_reuses_only_matching_successful_models() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("cache");
+        let pom = root.join("pom.xml");
+        let switch = |v: usize| {
+            std::fs::write(
+                &pom,
+                format!("<project><groupId>g</groupId><artifactId>a</artifactId><version>{v}</version></project>"),
+            )
+            .unwrap();
+            maven::load_with_repo(root, None)
+        };
+        for v in 1..=6 {
+            let m = switch(v);
+            let c = MavenCache {
+                version: MAVEN_CACHE_VERSION,
+                hash: hash_files(&maven::build_files(root, &m)),
+                at_ms: v as f64,
+                verbose: true,
+                option_hash: Some(hash_files(&m.option_files)),
+                profiles: Some(vec![]),
+                jdk_activations: Some(m.jdk_activations),
+                error: (v == 4).then(|| "failed".to_string()),
+                ..Default::default()
+            };
+            super::store_maven(&dir, &c).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(dir.join(super::MODEL_HISTORY)).unwrap().count(), 3);
+        let mut m = switch(5);
+        apply_maven_cache(root, &dir, &mut m);
+        assert_eq!(m.synced_at, Some(5.0));
+        assert!(!m.stale);
+        m.jdk_activations.insert("17".into());
+        apply_maven_cache(root, &dir, &mut m);
+        assert!(m.stale);
+        save_maven_profiles(&dir, &["other".into()]).unwrap();
+        let mut other = switch(5);
+        apply_maven_cache(root, &dir, &mut other);
+        assert!(other.stale);
+        save_maven_profiles(&dir, &[]).unwrap();
+        let mut failed = switch(4);
+        apply_maven_cache(root, &dir, &mut failed);
+        assert!(failed.stale);
+    }
+
+    #[test]
     fn caches_merge_and_go_stale() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("p");
@@ -1380,6 +1519,7 @@ printf '@openidea-model\t%s\n' '{app}'
             verbose: true,
             jdk_activations: None,
             option_hash: None,
+            profiles: None,
             projects: vec![CachedMavenProject {
                 key: "g:a".into(),
                 plugins: vec![maven::plugin(
@@ -1432,6 +1572,7 @@ printf '@openidea-model\t%s\n' '{app}'
             verbose: true,
             jdk_activations: None,
             option_hash: None,
+            profiles: None,
             projects: vec![CachedMavenProject {
                 key: "g:a".into(),
                 plugins: vec![maven::plugin(
