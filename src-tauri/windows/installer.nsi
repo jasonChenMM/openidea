@@ -528,6 +528,14 @@ Function .onInit
       StrCpy $INSTDIR "$LOCALAPPDATA\${PRODUCTNAME}"
     !endif
 
+    ; A portable installation predates the NSIS registry entry. Prefer it
+    ; only in the local build. A registered path or explicit /D still wins.
+    !if "${BUNDLEID}" == "local.openidea.desktop"
+      ${If} ${FileExists} "D:\openidea\openidea.exe"
+      ${AndIf} ${FileExists} "D:\openidea\openidea.properties"
+        StrCpy $INSTDIR "D:\openidea"
+      ${EndIf}
+    !endif
     Call RestorePreviousInstallLocation
   ${EndIf}
 

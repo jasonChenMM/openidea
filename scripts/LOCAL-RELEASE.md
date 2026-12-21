@@ -9,8 +9,9 @@
 ```powershell
 pnpm install --frozen-lockfile
 if ($LASTEXITCODE) { throw 'Install failed' }
-pnpm exec tauri build --config src-tauri/tauri.local-release.conf.json --bundles nsis
-if ($LASTEXITCODE) { throw 'Installer build failed' }
+pnpm exec tauri build --config src-tauri/tauri.local-release.conf.json --no-bundle
+if ($LASTEXITCODE) { throw 'Desktop build failed' }
+pwsh -NoProfile -File .\scripts\package-windows.ps1
 ```
 
 使用项目现有的 Tauri NSIS 安装向导。安装程序位于 `target/release/bundle/nsis`。本地版本关闭上游更新端点。安装程序升级桌面应用，已有便携版首次使用安装向导时需选择原安装目录，以沿用 openidea.properties 和现有工具。安装前退出应用，备份配置。应用数据、凭证、项目历史和索引不得打包。
